@@ -1,7 +1,7 @@
 """ohara: small, readable implementations of LLM papers, plus a training stack.
 
 The names below are the ones most scripts need. Everything else is one import
-away, e.g. ``from ohara.models.phi import Phi`` or
+away, e.g. ``from ohara.models.qwen38 import Qwen38`` or
 ``from ohara.modules.mlp import SwiGLU``.
 
 Attributes are resolved on first access so that ``import ohara`` costs about as

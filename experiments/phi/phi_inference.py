@@ -1,7 +1,7 @@
 """Download microsoft/phi-2 and generate from it in fp16.
 
-    uv run python examples/phi_inference.py --prompt "Once upon a time"
-    uv run python examples/phi_inference.py --interactive
+    uv run python experiments/phi/phi_inference.py --prompt "Once upon a time"
+    uv run python experiments/phi/phi_inference.py --interactive
 """
 
 from __future__ import annotations
@@ -12,8 +12,9 @@ import time
 from transformers import AutoTokenizer
 
 from ohara.inference import Inference
-from ohara.models.phi import Phi
 from ohara.utils import auto_accelerator
+
+from phi import Phi
 
 
 def parse_args() -> argparse.Namespace:

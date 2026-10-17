@@ -9,10 +9,7 @@ import torch.nn.functional as F
 from safetensors.torch import load_file, save_file
 
 from ohara.models.llama import Config, Llama
-from ohara.models.mamba import Mamba, MambaConfig
-from ohara.models.phi import Phi, PhiConfig
 from ohara.models.qwen3 import Qwen3, Qwen3Config
-from ohara.models.retnet import Config as RetNetConfig, RetNet
 from ohara.models.transformer import Config as TransformerConfig, Transformer
 from ohara.modules.attention import CausalAttention
 from ohara.modules.linear_rnn import RG_LRU
@@ -139,21 +136,6 @@ def test_causal_attention_mask_matches_diagnostic_path(boolean):
     torch.testing.assert_close(normal, diagnostic, atol=1e-6, rtol=1e-5)
 
 
-def test_retnet_causal_prefix_invariance():
-    model = RetNet(
-        RetNetConfig(vocab_size=32, seq_len=8, d_model=16, num_heads=2, num_layers=1, dropout=0)
-    ).eval()
-    ids = torch.randint(0, 32, (2, 8))
-    changed = ids.clone()
-    changed[:, 4:] = (changed[:, 4:] + 1) % 32
-    torch.testing.assert_close(model(ids)[:, :4], model(changed)[:, :4], atol=1e-7, rtol=1e-6)
-    # Position rotations must influence cross-position scores.
-    before = model(ids)
-    model.freq_cos.fill_(1)
-    model.freq_sin.zero_()
-    assert not torch.allclose(before, model(ids))
-
-
 def test_transformer_activation_and_length_contract():
     cfg = TransformerConfig(32, 8, 16, 32, 4, num_layers=1, dropout=0, activation="relu")
     relu, gelu = Transformer(cfg), Transformer(replace(cfg, activation="gelu"))
@@ -243,34 +225,3 @@ def test_mixed_dense_expert_widths():
     model = Llama(cfg)
     assert model.layers[0].ff.experts[0].up.out_features == 8
     assert model.layers[1].ff.up.out_features == 32
-
-
-def test_mamba_pure_bfloat16_forward_and_step():
-    model = Mamba(MambaConfig(d_model=8, n_layers=1, d_state=4)).to(torch.bfloat16).eval()
-    x = torch.randn(2, 4, 8, dtype=torch.bfloat16)
-    actual = model(x)
-    assert actual.dtype == torch.bfloat16 and torch.isfinite(actual).all()
-    # The recurrent block follows the same dtype boundary.
-    block = model.layers[0].mixer
-    cache = (None, torch.zeros(2, 16, 3, dtype=torch.bfloat16))
-    out, _ = block.step(x[:, 0], cache)
-    assert out.dtype == torch.bfloat16 and torch.isfinite(out).all()
-
-
-def test_phi_cache_rotated_only_new_tokens_and_length_limit():
-    model = Phi(
-        PhiConfig(
-            vocab_size=32,
-            max_sequence_length=8,
-            hidden_size=16,
-            num_attention_heads=2,
-            num_hidden_layers=1,
-            rotary_dim=0.5,
-        )
-    ).eval()
-    ids = torch.randint(0, 32, (2, 6))
-    cache = model.build_kv_cache(2)
-    outputs = [model(ids[:, i : i + 1], cache, i) for i in range(6)]
-    torch.testing.assert_close(torch.cat(outputs, 1), model(ids), atol=1e-6, rtol=1e-5)
-    with pytest.raises(ValueError, match="max_sequence_length"):
-        model(torch.zeros(1, 9, dtype=torch.long))

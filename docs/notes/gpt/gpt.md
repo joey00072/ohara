@@ -1,6 +1,6 @@
 # GPT
 
-Implementation: [gpt.py](../../../ohara/models/gpt.py).
+Implementation: [gpt.py](../../../experiments/gpt/gpt.py).
 
 This model uses learned position embeddings, LayerNorm, and causal attention.
 `Config.mlp` selects the feed-forward block; the default MLP uses SiLU.

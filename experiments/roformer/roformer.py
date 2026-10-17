@@ -2,7 +2,7 @@
 
 Paper: https://arxiv.org/abs/2104.09864
 
-This is the same block layout as :mod:`ohara.models.gpt`, with the learned
+This is the same block layout as the GPT in ``experiments/gpt/gpt.py``, with the learned
 position embedding replaced by RoPE applied to q/k inside attention.
 """
 

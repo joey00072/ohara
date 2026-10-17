@@ -3,7 +3,7 @@ import unittest
 import torch
 
 from ohara.inference import Inference
-from ohara.models.gpt import Config, GPT
+from ohara.models.transformer import Config, Transformer
 
 
 class DummyTokenizer:
@@ -100,9 +100,9 @@ class InferenceTests(unittest.TestCase):
             )
 
 
-def test_default_gpt_inference_matches_explicit_uncached_generation():
-    model = GPT(Config(vocab_size=32, hidden_size=16, num_attention_heads=2,
-                       num_hidden_layers=1, dropout=0.0, max_sequence_length=8))
+def test_default_inference_without_cache_builder_matches_explicit_uncached_generation():
+    model = Transformer(Config(vocab_size=32, seq_len=8, d_model=16, hidden_dim=32,
+                               num_heads=2, num_layers=1, dropout=0.0))
     automatic = Inference(model, DummyTokenizer(), device="cpu")
     uncached = Inference(model, DummyTokenizer(), device="cpu", use_kv_cache=False)
     options = dict(max_new_tokens=4, temperature=0.0, stream=False)

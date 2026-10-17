@@ -8,8 +8,8 @@ Two interfaces live here, and every model in this repo uses one of them:
   form. Angles are computed once and cached as buffers on the model, then
   applied to q/k in ``(batch, seq_len, num_heads, head_dim)`` layout.
 - :class:`RoPE` — a module that computes its own angles on the fly and can
-  rotate only the first ``dims`` features. Used by phi, where the checkpoint
-  only rotates part of each head.
+  rotate only the first ``dims`` features. The phi experiment uses it because
+  its checkpoint only rotates part of each head.
 """
 
 from __future__ import annotations
