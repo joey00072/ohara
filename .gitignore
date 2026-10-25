@@ -73,3 +73,7 @@ ref
 
 # Downloaded evaluation assets
 eval_bundle/
+
+# autoresearch run outputs
+autoresearch/results.tsv
+autoresearch/run.log
