@@ -19,7 +19,13 @@
 #   TOKEN_RATIO       training tokens per effective parameter          (default 12)
 #   SHARDS            ClimbMix parquet shards to stage                 (default 24)
 #   NUM_WORKERS       dataloader processes per rank                    (default 1)
-#   SERVE             launch the chat web UI when training finishes    (default 1)
+#   TRAIN_DOCS        training documents to stage                      (default 4000000)
+#   VAL_DOCS          validation documents to stage                    (default 20000)
+#   TOKENIZER         Hugging Face tokenizer                           (default EleutherAI/gpt-neo-125m)
+#   DATA_DIR          staged corpus directory                          (default ./data/scaling_corpus)
+#   CKPT_DIR          checkpoint directory                             (default ./ckpt)
+#   SFT_ITERS         supervised finetuning iterations                 (default 800)
+#   SERVE            launch the chat web UI when training finishes    (default 1)
 #   PORT              port for the chat web UI                         (default 8080)
 set -euo pipefail
 

@@ -114,6 +114,21 @@ def test_rope_module_passes_through_unrotated_tail() -> None:
     torch.testing.assert_close(out[..., 4:], x[..., 4:])
 
 
+def test_rope_module_angles_stay_exact_in_bf16() -> None:
+    # Positions past 256 are not representable in BF16; the angles must be built in FP32.
+    rope = RoPE(dims=8)
+    x = torch.randn(1, 2, 8)
+    expected = rope(x, offset=1000).bfloat16().float()
+    actual = rope(x.bfloat16(), offset=1000).float()
+    torch.testing.assert_close(actual, expected, rtol=0.0, atol=0.05)
+
+
+def test_apply_rope_keeps_each_input_dtype() -> None:
+    cis = precompute_freqs_cis(8, 4)
+    q, k = apply_rope(torch.randn(1, 4, 2, 8), torch.randn(1, 4, 2, 8).double(), cis)
+    assert q.dtype == torch.float32 and k.dtype == torch.float64
+
+
 def test_rope_rejects_odd_width() -> None:
     # An odd width would broadcast two different-sized halves together.
     with pytest.raises(ValueError, match="even"):

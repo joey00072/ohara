@@ -19,6 +19,7 @@ from transformers import PreTrainedTokenizerBase
 
 from ohara.chat import (
     ASSISTANT_END,
+    CHAT_SPECIAL_TOKENS,
     load_chat_tokenizer,
     render_for_completion,
     special_token_ids,
@@ -280,7 +281,13 @@ class ChatEngine:
         self.model = model.to(device=self.device, dtype=self.dtype).eval()
         self.tokenizer = tokenizer
         self.enable_thinking = enable_thinking
-        self.uses_hf_chat_template = bool(getattr(tokenizer, "chat_template", None))
+        # A tokenizer extended with ohara's chat tokens belongs to an ohara SFT
+        # model, even when its base (e.g. Qwen's) ships an unrelated template.
+        vocab = tokenizer.get_vocab()
+        has_ohara_chat_tokens = all(token in vocab for token in CHAT_SPECIAL_TOKENS)
+        self.uses_hf_chat_template = (
+            bool(getattr(tokenizer, "chat_template", None)) and not has_ohara_chat_tokens
+        )
         self.supports_thinking = self.uses_hf_chat_template and bool(
             getattr(model, "supports_thinking", False)
         )

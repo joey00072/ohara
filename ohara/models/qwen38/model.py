@@ -54,6 +54,8 @@ class Experts(GroupedMoE):
             out = self._dispatch_reference(flat, indices, weights)
         out = out + self._shared(flat) * self.shared_output_gate(flat).sigmoid()
         if self.training:
+            # Feeds the inherited ``expert_load`` monitor, like GroupedMoE and the EP block.
+            self.expert_counts += torch.bincount(indices.reshape(-1), minlength=self.num_experts)
             if context is not None:
                 auxiliary = context.router_loss(probabilities, indices, x.shape[:2])
             else:

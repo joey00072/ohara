@@ -19,6 +19,11 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Evaluate explicitly defined token perplexity")
     parser.add_argument("--model", required=True, help="Hugging Face model ID or local directory")
     parser.add_argument("--backend", choices=("hf", "ohara"), default="hf")
+    parser.add_argument(
+        "--tokenizer",
+        default=None,
+        help="tokenizer ID or directory (default: --model; export_safetensors.py output has none)",
+    )
     parser.add_argument("--dataset", default="Salesforce/wikitext")
     parser.add_argument("--dataset-config", default="wikitext-2-raw-v1")
     parser.add_argument("--split", default="test")
@@ -36,7 +41,7 @@ def main() -> None:
     args = parse_args()
     device = auto_accelerator()
     dtype = torch.bfloat16 if args.dtype == "bfloat16" else torch.float32
-    tokenizer = AutoTokenizer.from_pretrained(args.model)
+    tokenizer = AutoTokenizer.from_pretrained(args.tokenizer or args.model)
     if args.backend == "ohara":
         config_path = Path(args.model) / "config.json"
         if not config_path.is_file():
@@ -83,6 +88,7 @@ def main() -> None:
 
     result = {
         "model": args.model,
+        "tokenizer": args.tokenizer or args.model,
         "backend": args.backend,
         "dataset": args.dataset,
         "dataset_config": args.dataset_config,

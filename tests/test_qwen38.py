@@ -207,3 +207,17 @@ def test_fla_delta_matches_reference():
     b = torch.autograd.grad(expected.float().square().sum(), (q, k, v, g, beta))
     for ga, gb in zip(a, b):
         torch.testing.assert_close(ga, gb, atol=0.05, rtol=0.05)
+
+
+def test_dense_experts_record_expert_load_in_training_only():
+    torch.manual_seed(10)
+    model = Qwen38(tiny())
+    tokens = torch.randint(1, 256, (2, 5))
+    experts = model.layers[0].experts
+    with torch.no_grad():
+        model.eval()(tokens)
+        assert experts.expert_load().sum() == 0
+        model.train()(tokens)
+    load = experts.expert_load()
+    assert load.sum() == tokens.numel() * model.config.top_k
+    assert experts.expert_load().sum() == 0

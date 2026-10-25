@@ -178,7 +178,7 @@ class MoE(nn.Module):
 
     @torch.no_grad()
     def apply_qb_update(self, process_group=None) -> None:
-        """Update quantile balancing for every loop or grouped MoE after an optimizer step."""
+        """Solve this layer's router bias over all valid tokens once per optimizer step."""
         update_bias(self, process_group)
 
     @torch.no_grad()

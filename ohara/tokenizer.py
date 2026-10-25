@@ -168,7 +168,7 @@ def get_token_bytes(
                 raise ValueError(f"invalid token-byte cache: {cache_file}")
             if token_bytes.ndim != 1 or token_bytes.numel() != len(tokenizer):
                 raise ValueError(f"token-byte cache vocabulary mismatch: {cache_file}")
-            if isinstance(payload, dict) and payload.get("byte_count_version") == 2:
+            if isinstance(payload, dict) and payload.get("byte_count_version") == 3:
                 return token_bytes.to(device=device)
 
     vocab_size = len(tokenizer)
@@ -185,6 +185,12 @@ def get_token_bytes(
         return isinstance(value, list) and any(has_bytelevel(v) for v in value)
 
     bytelevel = has_bytelevel(decoder_config) or hasattr(tokenizer, "byte_decoder")
+    # SentencePiece-style vocabularies mark a word-initial space with U+2581.
+    # Decoding a lone token strips that space, which would drop a byte per word.
+    # Counting the marker instead adds at most the one dummy prefix per document.
+    metaspace = not bytelevel and (
+        "\u2581" in json.dumps(decoder_config, ensure_ascii=False) or hasattr(tokenizer, "sp_model")
+    )
     added_ids = set(getattr(tokenizer, "get_added_vocab", dict)().values())
     for token_id in range(vocab_size):
         if not include_special and token_id in special_ids:
@@ -197,6 +203,8 @@ def get_token_bytes(
             token = getattr(tokenizer, "convert_ids_to_tokens", lambda _: "")(token_id)
             if len(token) == 6 and token.startswith("<0x") and token.endswith(">"):
                 token_bytes[token_id] = 1
+            elif metaspace and token_id not in added_ids and token_id not in special_ids:
+                token_bytes[token_id] = len(token.replace("\u2581", " ").encode("utf-8"))
             else:
                 text = tokenizer.decode([token_id], skip_special_tokens=False)
                 token_bytes[token_id] = len(text.encode("utf-8"))
@@ -209,7 +217,7 @@ def get_token_bytes(
             with open(temporary, "wb") as f:
                 torch.save(
                     {
-                        "byte_count_version": 2,
+                        "byte_count_version": 3,
                         "tokenizer": str(getattr(tokenizer, "name_or_path", "unknown")),
                         "include_special": include_special,
                         "token_bytes": token_bytes,

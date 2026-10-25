@@ -334,31 +334,14 @@ class TensorParallelExperts(nn.Module):
         output.index_add_(0, rows, values.to(output.dtype))
         return output
 
-    def forward(
-        self,
-        value: torch.Tensor,
-        context=None,
-        *,
-        expert_indices: torch.Tensor | None = None,
-        expert_weights: torch.Tensor | None = None,
-        return_routing: bool = False,
-    ):
+    def forward(self, value: torch.Tensor, context=None):
         if value.size(-1) != self.dim:
             raise ValueError(f"experts expect input width {self.dim}")
         flat = value.reshape(-1, self.dim)
         logits = self.router(flat)
         probabilities = logits.float().softmax(-1)
-        if (expert_indices is None) != (expert_weights is None):
-            raise ValueError("expert_indices and expert_weights must be supplied together")
-        if expert_indices is None:
-            selected = logits.topk(self.top_k, dim=-1).indices
-            weights = logits.gather(-1, selected).softmax(-1)
-        else:
-            selected, weights = expert_indices, expert_weights
-            if selected.shape != (flat.size(0), self.top_k) or weights.shape != selected.shape:
-                raise ValueError("expert routing must have shape (tokens, top_k)")
-            selected = selected.to(device=flat.device, dtype=torch.long)
-            weights = weights.to(device=flat.device)
+        selected = logits.topk(self.top_k, dim=-1).indices
+        weights = logits.gather(-1, selected).softmax(-1)
         # Each expert hidden slice contributes a distinct input gradient. The
         # router and shared expert see the original replicated input and must
         # keep their ordinary per-rank gradients.
@@ -380,10 +363,7 @@ class TensorParallelExperts(nn.Module):
             if not hasattr(context, "router_loss"):
                 raise TypeError("TP expert context must provide router_loss")
             auxiliary = context.router_loss(probabilities, selected, value.shape[:2])
-        output = routed.reshape_as(value)
-        if return_routing:
-            return output, auxiliary, selected, weights
-        return output, auxiliary
+        return routed.reshape_as(value), auxiliary
 
 
 def tensor_parallelize(model, mesh):

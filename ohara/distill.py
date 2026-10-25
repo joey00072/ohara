@@ -1,7 +1,10 @@
 """Top-k logit distillation from a memory-mapped teacher cache.
 
-The cache stores top-k indices, logits, and the full-vocabulary logsumexp.
-The loss matches k explicit probabilities and one residual probability::
+The cache stores top-k indices and values plus a per-position normalizer.
+:func:`build_teacher_cache` stores the values as log-probabilities (already
+centered by the full-vocabulary logsumexp) and a zero normalizer, which keeps
+fp16 storage precise. The loss matches k explicit probabilities and one
+residual probability::
 
     p_i = exp(logit_i - logsumexp)
     p_other = 1 - sum(p_i)

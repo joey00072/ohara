@@ -119,6 +119,19 @@ class TokenizerTests(unittest.TestCase):
         self.assertEqual(len(ids), 2)
         self.assertEqual(int(get_token_bytes(tokenizer)[ids].sum()), 2)
 
+    def test_metaspace_tokens_count_their_leading_space(self):
+        from tokenizers import Tokenizer, models, pre_tokenizers, decoders
+        from transformers import PreTrainedTokenizerFast
+        vocab = {"<unk>": 0, "\u2581hello": 1, "\u2581world": 2}
+        backend = Tokenizer(models.WordLevel(vocab=vocab, unk_token="<unk>"))
+        backend.pre_tokenizer = pre_tokenizers.Metaspace(prepend_scheme="never")
+        backend.decoder = decoders.Metaspace(prepend_scheme="never")
+        tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, unk_token="<unk>")
+        text = " hello world"
+        ids = tokenizer.encode(text, add_special_tokens=False)
+        self.assertEqual(ids, [1, 2])
+        self.assertEqual(int(get_token_bytes(tokenizer)[ids].sum()), len(text.encode("utf-8")))
+
     def test_get_token_bytes_zeroes_special_tokens(self):
         tokenizer = DummyTokenizer("dummy")
         token_bytes = get_token_bytes(tokenizer)

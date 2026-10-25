@@ -44,7 +44,7 @@ for your own data, multiple GPUs, and resuming runs. Each script accepts `--help
 
 | Location | Purpose |
 | --- | --- |
-| [ohara/models/](./ohara/models/) | Dense, MoE, and recurrent models. |
+| [ohara/models/](./ohara/models/) | Dense, MoE, and hybrid linear-attention models. |
 | [ohara/modules/](./ohara/modules/) | Shared attention, feed-forward, routing, and cache layers. |
 | [ohara/runtime/](./ohara/runtime/) | Device placement, precision, parallelism, and checkpointing. |
 | [ohara/trainer.py](./ohara/trainer.py) | Training loop, evaluation, and metrics. |

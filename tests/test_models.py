@@ -159,3 +159,12 @@ def test_llama_scaling_param_groups_sum_to_total() -> None:
         == counts["total"]
     )
     assert counts["total"] == sum(p.numel() for p in model.parameters())
+
+
+def test_qwen3_init_zeroes_attention_biases() -> None:
+    config = Qwen3Config(vocab_size=32, max_sequence_length=8, hidden_size=16,
+                         intermediate_size=32, num_hidden_layers=1, num_attention_heads=2,
+                         num_key_value_heads=1, head_dim=8, attention_bias=True)
+    attention = Qwen3(config).layers[0].attn
+    for linear in (attention.query, attention.key, attention.value, attention.proj):
+        assert torch.count_nonzero(linear.bias) == 0

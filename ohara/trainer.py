@@ -146,11 +146,6 @@ class Trainer:
     def _is_distributed() -> bool:
         return dist.is_available() and dist.is_initialized()
 
-    def _all_reduce_sum(self, tensor: torch.Tensor) -> torch.Tensor:
-        if self._is_distributed():
-            dist.all_reduce(tensor, op=dist.ReduceOp.SUM)
-        return tensor
-
     def _all_reduce_data_sum(self, tensor: torch.Tensor) -> torch.Tensor:
         if self._is_distributed() and self.world_size > 1:
             dist.all_reduce(
@@ -246,6 +241,9 @@ class Trainer:
     @torch.no_grad()
     def evaluate(self, dataloader: DataLoader, num_batches: int) -> dict[str, float]:
         source = dataloader.iterable if isinstance(dataloader, BetterCycle) else dataloader
+        # Opening an evaluation iterator advances a device loader's sampler
+        # epoch; restore it so evaluation never reshuffles later training epochs.
+        epoch = getattr(source, "epoch", None)
         dataset = getattr(source, "dataset", None)
         save_state = getattr(dataset, "state_dict", None)
         load_state = getattr(dataset, "load_state_dict", None)
@@ -266,6 +264,8 @@ class Trainer:
         finally:
             if state is not None:
                 load_state(state)
+            if epoch is not None:
+                source.epoch = epoch
             torch.set_rng_state(cpu_rng)
             if cuda_rng is not None:
                 torch.cuda.set_rng_state_all(cuda_rng)
@@ -364,11 +364,14 @@ class Trainer:
             evaluation_iterator.close()
             gc.collect()
 
-        self._all_reduce_sum(total_loss)
-        self._all_reduce_sum(total_tokens)
-        self._all_reduce_sum(total_correct)
-        self._all_reduce_sum(total_bpb_nats)
-        self._all_reduce_sum(total_bytes)
+        # Tensor-parallel ranks score identical replicated batches, so sum over
+        # data-parallel replicas only; a world-group sum would count each
+        # token and byte once per TP rank.
+        self._all_reduce_data_sum(total_loss)
+        self._all_reduce_data_sum(total_tokens)
+        self._all_reduce_data_sum(total_correct)
+        self._all_reduce_data_sum(total_bpb_nats)
+        self._all_reduce_data_sum(total_bytes)
 
         tokens = float(total_tokens.item())
         if tokens <= 0:

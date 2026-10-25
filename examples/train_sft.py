@@ -454,6 +454,9 @@ def _run(cleanup: ExitStack) -> None:
             "max_iters": args.max_iters,
             "train_time_sec": wall_time,
         }
+        if "bpb" in final:
+            metadata["initial_val_bpb"] = initial["bpb"]
+            metadata["val_bpb"] = final["bpb"]
         (tokenizer_dir / "ohara_chat.json").write_text(
             json.dumps(metadata, indent=2) + "\n", encoding="utf-8"
         )

@@ -61,6 +61,7 @@ runs/
 runs/*
 !runs/*.sh
 scaling_results/
+export/
 wandb/
 **/logs*/
 */media/

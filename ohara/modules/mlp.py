@@ -76,7 +76,7 @@ class GLU(nn.Module):
         GLU Variants Improve Transformer
         https://arxiv.org/abs/2002.05202v1
 
-        order in which W1,W2,W3 are multiplied is as per llama (for compatiblity)
+        down(activation(gate(x)) * up(x)); with silu this is SwiGLU.
         """
         super().__init__()
         self.dim = dim

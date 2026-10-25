@@ -220,6 +220,13 @@ class OharaEngine:
                 "combined tensor and data parallelism is not supported by this engine; "
                 "use pure TP or pure DDP"
             )
+        if strategy == StrategyType.SINGLE and self.topology.dp_enabled:
+            # The trainer scales and shards data for every replica; without DDP
+            # nothing averages gradients, so the replicas would silently diverge.
+            raise ValueError(
+                f"strategy=single cannot run {self.topology.dp_world_size} data-parallel "
+                "replicas without gradient synchronization; use strategy=ddp or auto"
+            )
 
         if self.topology.tp_enabled:
             self._build_meshes()

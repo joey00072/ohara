@@ -52,7 +52,6 @@ class Attention(nn.Module):
         self.head_dim = config.d_model // config.num_heads
         self.num_kv_heads = config.num_heads if config.num_kv_heads == 0 else config.num_kv_heads
         assert self.num_heads % self.num_kv_heads == 0
-        self.num_queries_per_kv = self.num_heads // self.num_kv_heads
 
         self.key = nn.Linear(d_model, self.head_dim * self.num_kv_heads, config.bias)
         self.query = nn.Linear(d_model, self.head_dim * self.num_heads, config.bias)
@@ -62,9 +61,7 @@ class Attention(nn.Module):
         self.attn_dropout = nn.Dropout(config.dropout)
         self.res_dropout = nn.Dropout(config.dropout)
 
-        self.flash_attn = hasattr(torch.nn.functional, "scaled_dot_product_attention")
-
-    def forward(self, x: torch.Tensor, mask: torch.Tensor, freqs_cis) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, freqs_cis) -> torch.Tensor:
         batch, seq_len, d_model = x.shape
 
         k: torch.Tensor  # type hint for lsp
@@ -90,8 +87,7 @@ class Attention(nn.Module):
         output = torch.nn.functional.scaled_dot_product_attention(
             q,
             k,
-            v,  # order impotent
-            attn_mask=None,
+            v,
             dropout_p=self.attn_dropout.p if self.training else 0.0,
             is_causal=True,
             enable_gqa=self.num_kv_heads != self.num_heads,
@@ -122,8 +118,8 @@ class Block(nn.Module):
         self.norm1 = RMSNorm(config.d_model)
         self.norm2 = RMSNorm(config.d_model)
 
-    def forward(self, x, mask, freqs_cis):
-        x = x + self.attn(self.norm1(x), mask, freqs_cis)
+    def forward(self, x, freqs_cis):
+        x = x + self.attn(self.norm1(x), freqs_cis)
         x = x + self.ff(self.norm2(x))
         return x
 
@@ -148,8 +144,6 @@ class Transformer(nn.Module):
         self.register_buffer("freq_cos", cos, persistent=False)
         self.register_buffer("freq_sin", isin, persistent=False)
 
-        self.mask = None
-
         self.apply(self._init_weights)
 
     def _load_from_state_dict(
@@ -170,7 +164,7 @@ class Transformer(nn.Module):
         freqs_cis = self.freq_cos[:seqlen], self.freq_sin[:seqlen]
 
         for layer in self.layers:
-            x = layer(x, self.mask, freqs_cis)
+            x = layer(x, freqs_cis)
 
         x = self.norm(x)
         x = self.vocab_proj(x)

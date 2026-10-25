@@ -176,6 +176,32 @@ class TrainerTests(unittest.TestCase):
         self.assertEqual(trainer.train_dataloader.idx, 2)
         self.assertEqual(trainer.train_tokens_seen, 64)
 
+    def test_training_evaluation_keeps_sampler_epoch(self):
+        engine = OharaEngine(EngineConfig(precision=PrecisionConfig(mode=PrecisionMode.FP32)))
+        model = engine.prepare(EchoModel(vocab_size=16))
+        dataset = FiniteEchoDataset()
+        sampler = torch.utils.data.DistributedSampler(dataset, num_replicas=1, rank=0)
+        train_loader = engine.prepare_dataloaders(
+            DataLoader(dataset, batch_size=2, sampler=sampler)
+        )
+        trainer = Trainer(
+            engine=engine,
+            model=model,
+            optimizer=torch.optim.SGD(model.parameters(), lr=1e-3),
+            train_dataloader=train_loader,
+            val_dataloader=train_loader,
+            get_lr=lambda _: 1e-3,
+            micro_batch=1,
+            max_iters=1,
+            eval_iters=0,
+            save_ckpt_iters=0,
+        )
+        next(trainer.train_dataloader)
+        self.assertEqual(train_loader.epoch, 1)
+        trainer.evaluate(trainer.train_dataloader, 1)
+        # Evaluation must not consume the shuffle seed of the next training epoch.
+        self.assertEqual(train_loader.epoch, 1)
+
     def test_train_scales_group_learning_rates_and_muon_hyperparameters(self):
         trainer = self._build_trainer(max_iters=1, eval_iters=0)
         group = trainer.optimizer.param_groups[0]

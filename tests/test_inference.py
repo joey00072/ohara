@@ -129,5 +129,25 @@ def test_cache_builder_returning_none_uses_full_prefix():
     assert model.lengths == [3, 4, 5]
 
 
+def test_generation_stops_at_transformer_seq_len():
+    # The minimal Transformer names its context window ``seq_len``.
+    model = Transformer(Config(vocab_size=32, seq_len=6, d_model=16, hidden_dim=32,
+                               num_heads=2, num_layers=1, dropout=0.0))
+    output = Inference(model, DummyTokenizer(), device="cpu").generate(
+        "hi", max_new_tokens=10, temperature=0.0, stream=False,
+    )
+    assert len(output.split()) == 6
+
+
+def test_kv_cache_is_built_once_per_generate_call():
+    model = CachedDummyModel()
+    builds = []
+    model.build_kv_cache = lambda: builds.append(1) or object()
+    inf = Inference(model, DummyTokenizer(), device="cpu", max_new_tokens=1)
+    assert builds == []
+    inf.generate("hi", temperature=0.0, stream=False)
+    assert builds == [1]
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -29,10 +29,8 @@ class Inference:
         self.default_top_p = top_p
         self.max_new_tokens = max_new_tokens
         self.use_kv_cache = use_kv_cache
-        if self.use_kv_cache and hasattr(self.model, "build_kv_cache"):
-            self.kv_cache = self.model.build_kv_cache()
-        else:
-            self.kv_cache = None
+        # Built fresh by each generate() call.
+        self.kv_cache = None
 
     @staticmethod
     @torch.inference_mode()
@@ -77,17 +75,21 @@ class Inference:
             max_new_tokens = self.max_new_tokens
         if max_new_tokens < 0:
             raise ValueError("max_new_tokens cannot be negative")
+        # Drop the previous cache before allocating the next one.
+        self.kv_cache = None
         if self.use_kv_cache and hasattr(self.model, "build_kv_cache"):
             self.kv_cache = self.model.build_kv_cache()
-        else:
-            self.kv_cache = None
         device = self.device
         token_ids = self.tokenizer.encode(prompt)
         if not token_ids:
             raise ValueError("prompt must encode to at least one token")
         inputs = torch.tensor(token_ids, dtype=torch.long, device=device).reshape(1, -1)
         model_config = getattr(self.model, "config", None)
-        max_sequence_length = getattr(model_config, "max_sequence_length", None)
+        # Llama/Qwen configs call the context window max_sequence_length;
+        # the minimal Transformer config calls it seq_len.
+        max_sequence_length = getattr(model_config, "max_sequence_length", None) or getattr(
+            model_config, "seq_len", None
+        )
         if max_sequence_length is not None:
             if inputs.size(1) > max_sequence_length:
                 raise ValueError("prompt exceeds model max_sequence_length")

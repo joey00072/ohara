@@ -85,10 +85,11 @@ class Hawk(nn.Module):
             b=3 * init_std,
         )
 
+        out_std = self.hidden ** (-0.5)
         nn.init.trunc_normal_(
             self.output.weight,
             mean=0.0,
-            std=(self.hidden ** (-0.5)),
-            a=-3 * init_std,
-            b=3 * init_std,
+            std=out_std,
+            a=-3 * out_std,
+            b=3 * out_std,
         )

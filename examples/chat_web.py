@@ -1,7 +1,7 @@
 """Serve a browser chat UI for a finetuned Ohara model.
 
-    python examples/chat_web.py --checkpoint ./ckpt/sft.pt
-    python examples/chat_web.py --checkpoint joey00072/ohara-moe-0.9B-a91M-chat-d12
+    uv run python examples/chat_web.py --checkpoint ./ckpt/sft.pt
+    uv run python examples/chat_web.py --checkpoint joey00072/ohara-moe-0.9B-a91M-chat-d12
 
 Then open http://localhost:8080. To reach it from a laptop while the model runs
 on a remote box, either bind publicly with ``--host 0.0.0.0`` or, better, leave

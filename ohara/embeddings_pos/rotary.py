@@ -90,7 +90,7 @@ def apply_rope(q: Tensor, k: Tensor, cis: tuple[Tensor, Tensor]) -> tuple[Tensor
     xq_out = torch.stack([xq_out_r, xq_out_i], dim=-1).flatten(3)
     xk_out = torch.stack([xk_out_r, xk_out_i], dim=-1).flatten(3)
 
-    return xq_out.type_as(q), xk_out.type_as(q)
+    return xq_out.type_as(q), xk_out.type_as(k)
 
 
 class RoPE(nn.Module):
@@ -175,10 +175,13 @@ class RoPE(nn.Module):
         dtype: torch.dtype = torch.float32,
         device: torch.device | str | None = None,
     ) -> tuple[Tensor, Tensor]:
+        # Angles are always computed in FP32: in BF16, positions above 256 are
+        # no longer exact integers and the rotation drifts badly.
         half_dims = dims // 2
-        positions = torch.arange(offset, num_positions, dtype=dtype, device=device) * scale
+        positions = torch.arange(offset, num_positions, dtype=torch.float32, device=device) * scale
         freqs = torch.exp(
-            -torch.arange(0.0, half_dims, dtype=dtype, device=device) * (math.log(base) / half_dims)
+            -torch.arange(0.0, half_dims, dtype=torch.float32, device=device)
+            * (math.log(base) / half_dims)
         )
         theta = positions.reshape(-1, 1) * freqs.reshape(1, -1)
-        return torch.cos(theta), torch.sin(theta)
+        return torch.cos(theta).to(dtype), torch.sin(theta).to(dtype)

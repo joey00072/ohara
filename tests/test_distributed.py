@@ -15,7 +15,9 @@ from torch.nn import functional as F
 from torch.utils.data import DataLoader, TensorDataset
 
 from ohara.models.llama import Config, Llama
-from ohara.runtime import EngineConfig, OharaEngine, ParallelConfig, PrecisionConfig, PrecisionMode
+from ohara.runtime import (
+    EngineConfig, OharaEngine, ParallelConfig, PrecisionConfig, PrecisionMode, StrategyType,
+)
 from ohara.tokenbin import TokenBinDataset, write_token_bin
 from ohara.trainer import Trainer
 
@@ -54,6 +56,33 @@ def _run_distributed_case(rank, mode, directory):
     engine.launch()
     assert engine.global_rank == rank  # No RANK environment variable required.
     torch.manual_seed(12)
+    if mode == "single_strategy_dp":
+        # Unsynchronized replicas would silently diverge under the trainer.
+        single = OharaEngine(EngineConfig(strategy=StrategyType.SINGLE))
+        with pytest.raises(ValueError, match="without gradient synchronization"):
+            single.launch()
+        return
+    if mode == "tp_eval":
+        model = engine.prepare(Llama(Config(
+            vocab_size=16, hidden_size=16, intermediate_size=32,
+            max_sequence_length=8, num_attention_heads=4,
+            num_key_value_heads=2, num_hidden_layers=1, dropout=0,
+            weight_tying=False,
+        )))
+        loader = DataLoader(
+            TensorDataset(torch.tensor([[1, 2, 3]]), torch.tensor([[2, 3, 4]])),
+            batch_size=1,
+        )
+        trainer = Trainer(
+            engine, model, torch.optim.SGD(model.parameters(), lr=0.1), loader, loader,
+            lambda _: 0.1, micro_batch=1, max_iters=1, eval_iters=0, save_ckpt_iters=0,
+            print_every=100, token_bytes=torch.ones(16, dtype=torch.int32),
+        )
+        metrics = trainer.evaluate(trainer.val_dataloader, 1)
+        # Both TP ranks score the same replicated batch; it counts once.
+        assert metrics["tokens"] == 3
+        assert metrics["bytes"] == 3
+        return
     if mode == "tp_prebuilt_optimizer":
         model = Llama(Config(
             vocab_size=16,
@@ -330,6 +359,8 @@ def _worker(rank, rendezvous, mode, directory):
         "tp_prebuilt_optimizer",
         "tp_data",
         "ddp_data",
+        "tp_eval",
+        "single_strategy_dp",
     ],
 )
 def test_distributed_updates_and_checkpoints(tmp_path, monkeypatch, mode):

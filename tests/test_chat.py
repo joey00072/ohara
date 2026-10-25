@@ -474,6 +474,15 @@ class ChatEngineTests(unittest.TestCase):
         recovered = config_from_state_dict(Llama(config).state_dict(), moe_shared_exclusive=True)
         self.assertTrue(recovered.moe_shared_exclusive)
 
+    def test_ohara_chat_tokens_override_an_inherited_hf_template(self):
+        # e.g. an ohara Llama finetuned with Qwen's tokenizer, which ships a template.
+        self.tokenizer.chat_template = "{{ messages }}"
+        engine = tiny_engine(self.tokenizer)
+        self.assertFalse(engine.uses_hf_chat_template)
+        self.assertIn(self.specials[ASSISTANT_END], engine.stop_token_ids)
+        ids = engine.render_prompt([{"role": "user", "content": "hi"}])
+        self.assertEqual(ids[-1], self.specials[ASSISTANT_START])
+
     def test_generation_stops_at_assistant_end(self):
         engine = tiny_engine(self.tokenizer, forced_token=self.specials[ASSISTANT_END])
         deltas = list(

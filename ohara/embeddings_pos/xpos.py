@@ -18,7 +18,7 @@ class XPos(nn.Module):
         self.register_buffer("decay", decay)
 
     def forward(self, slen, recurrent=False):
-        # todo chukwire retation
+        # Chunkwise retention is not implemented: parallel or recurrent only.
         if recurrent:
             sin = torch.sin(self.angle * (slen - 1))
             cos = torch.cos(self.angle * (slen - 1))

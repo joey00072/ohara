@@ -59,7 +59,6 @@ class Attention(nn.Module):
             cfg.num_attention_heads if cfg.num_key_value_heads == 0 else cfg.num_key_value_heads
         )
         assert self.num_attention_heads % self.num_key_value_heads == 0
-        self.num_queries_per_kv = self.num_attention_heads // self.num_key_value_heads
 
         self.key = nn.Linear(hidden_size, self.head_dim * self.num_key_value_heads, cfg.bias)
         self.query = nn.Linear(hidden_size, self.head_dim * self.num_attention_heads, cfg.bias)
@@ -69,12 +68,9 @@ class Attention(nn.Module):
         self.attn_dropout = nn.Dropout(cfg.dropout)
         self.res_dropout = nn.Dropout(cfg.dropout)
 
-        self.flash_attn = hasattr(torch.nn.functional, "scaled_dot_product_attention")
-
     def forward(
         self,
         x: torch.Tensor,
-        mask: torch.Tensor,
         freqs_cis,
         kv_cache: KVCache | None = None,
         position_ids: int | None = None,
@@ -93,8 +89,7 @@ class Attention(nn.Module):
         q = q.view(batch, seq_len, self.num_attention_heads, self.head_dim)
         v = v.view(batch, seq_len, self.num_key_value_heads, self.head_dim)
 
-        freqs_cos, freqs_sin = freqs_cis
-        q, k = apply_rope(q, k, (freqs_cos, freqs_sin))
+        q, k = apply_rope(q, k, freqs_cis)
 
         # Apply KV cache if provided
         if kv_cache is not None:
@@ -179,13 +174,12 @@ class Block(nn.Module):
     def forward(
         self,
         x,
-        mask,
         freqs_cis,
         kv_cache: KVCache | None = None,
         position_ids: int | None = None,
         padding_mask: torch.Tensor | None = None,
     ):
-        x = x + self.attn(self.norm1(x), mask, freqs_cis, kv_cache, position_ids)
+        x = x + self.attn(self.norm1(x), freqs_cis, kv_cache, position_ids)
         normalized = self.norm2(x)
         if self.is_moe:
             x = x + self.ff(normalized, padding_mask=padding_mask)
@@ -257,8 +251,6 @@ class Llama(nn.Module):
         self.register_buffer("freq_cos", cos)
         self.register_buffer("freq_sin", isin)
 
-        self.mask = None
-
         self.apply(self._init_weights)
         if cfg.init_style == "nanochat":
             self._init_nanochat_weights()
@@ -285,6 +277,12 @@ class Llama(nn.Module):
         return_loss_details: bool = False,
         padding_mask: torch.Tensor | None = None,
     ):
+        """Return logits, or the summed token loss when ``targets`` is given.
+
+        ``position_ids`` is the scalar cache offset and only valid with ``kv_cache``.
+        ``padding_mask`` (True = padding) only keeps padded tokens out of MoE routing
+        statistics; attention stays purely causal, so pad on the right.
+        """
         if x.ndim != 2:
             raise ValueError("input token IDs must have shape (batch, sequence)")
         if padding_mask is not None:
@@ -307,7 +305,6 @@ class Llama(nn.Module):
             position_ids = int(position_ids.item())
 
         start_pos = 0
-        mask = self.mask
         if kv_cache is not None:
             if targets is not None:
                 raise ValueError("targets cannot be used with a KV cache")
@@ -316,7 +313,6 @@ class Llama(nn.Module):
             if position_ids is None or position_ids < 0:
                 raise ValueError("a non-negative position_ids is required with KV cache")
             start_pos = position_ids
-            mask = None
         elif position_ids is not None:
             raise ValueError("position_ids is only valid when using a KV cache")
 
@@ -336,7 +332,7 @@ class Llama(nn.Module):
         for idx, layer in enumerate(self.layers):
             cache = kv_cache[idx] if kv_cache is not None else None
             x = layer(
-                x, mask, freqs_cis, cache, start_pos if cache is not None else None,
+                x, freqs_cis, cache, start_pos if cache is not None else None,
                 padding_mask=padding_mask,
             )
 
