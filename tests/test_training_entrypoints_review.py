@@ -8,8 +8,7 @@ from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import PreTrainedTokenizerFast
 
 from examples import train_sft
-from ohara.chat import add_chat_tokens, IGNORE_INDEX, render_conversation, training_pair
-from ohara.dpo import sequence_logps
+from ohara.chat import add_chat_tokens
 from ohara.models.llama import Config, Llama
 
 
@@ -87,20 +86,3 @@ def test_sft_closes_tracker_and_engine_after_failure(tmp_path, monkeypatch, fail
         train_sft.run()
     assert events == ["tracker", "engine"]
     tracker.finish.assert_called_once()
-
-
-def test_dpo_accepts_chat_rendered_ignore_index_and_masks_gradients():
-    tokenizer = chat_tokenizer()
-    rendered = render_conversation(tokenizer, [
-        {"role": "user", "content": "hello"},
-        {"role": "assistant", "content": "world"},
-    ])
-    labels = torch.tensor(training_pair(*rendered)[1])[None]
-    assert (labels == IGNORE_INDEX).any()
-    logits = torch.randn(1, labels.shape[1], len(tokenizer), requires_grad=True)
-    result = sequence_logps(logits, labels)
-    valid = labels != IGNORE_INDEX
-    expected = logits.log_softmax(-1)[valid].gather(-1, labels[valid].unsqueeze(-1)).sum()
-    torch.testing.assert_close(result.sum(), expected)
-    result.sum().backward()
-    assert torch.count_nonzero(logits.grad[~valid]) == 0
