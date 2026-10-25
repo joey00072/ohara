@@ -16,7 +16,7 @@ from ohara.models.llama import Config as LlamaConfig, Llama
 from ohara.models.qwen38 import Config as QwenConfig, Qwen38
 
 
-def configs(sequence_length=512):
+def configs(sequence_length=512, ngram_vocab=97649):
     return {
         "llama": LlamaConfig(
             vocab_size=50304, hidden_size=512, intermediate_size=1456,
@@ -29,7 +29,7 @@ def configs(sequence_length=512):
             linear_key_heads=4, linear_value_heads=8,
             linear_key_dim=64, linear_value_dim=64, residual_rank=64,
             expert_dim=256, index_dim=32, token_budget=128, query_chunk_size=128,
-            ngram_vocab=97649, ngram_heads=4, ngram_dim=512, eos_token_id=50256,
+            ngram_vocab=ngram_vocab, ngram_heads=4, ngram_dim=512, eos_token_id=50256,
             backend="cuda", mtp_steps=1,
         ),
     }
@@ -181,7 +181,7 @@ def train(args):
         raise ValueError("prepare enough unique tokens for this run")
     torch.manual_seed(args.seed)
     torch.set_float32_matmul_precision("high")
-    cfg = configs(args.sequence_length)[args.model]
+    cfg = configs(args.sequence_length, args.ngram_vocab)[args.model]
     model = make_model(args.model, cfg).cuda()
     counts = parameter_counts(model)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, betas=(0.9, 0.95),
@@ -307,12 +307,14 @@ def main():
     parser.add_argument("--warmup", type=int, default=32)
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--eval-every", type=int, default=32)
+    parser.add_argument("--ngram-vocab", type=int, default=97649,
+                        help="rows per Qwen n-gram hash table; 97649 gives 50.0M table parameters")
     args = parser.parse_args()
     for name in ("train_tokens", "validation_tokens", "steps", "sequence_length", "micro_batch", "accumulation", "warmup", "lr", "eval_every"):
         if not math.isfinite(getattr(args, name)) or getattr(args, name) <= 0:
             parser.error(f"{name} must be finite and positive")
     if args.action == "describe":
-        for name, cfg in configs(args.sequence_length).items():
+        for name, cfg in configs(args.sequence_length, args.ngram_vocab).items():
             with torch.device("meta"):
                 model = make_model(name, cfg)
             print(json.dumps({"model": name, "parameters": parameter_counts(model), "config": asdict(cfg)}, indent=2))
