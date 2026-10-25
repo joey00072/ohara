@@ -63,6 +63,7 @@ def main() -> None:
     token_ids = tokenizer(
         text,
         add_special_tokens=False,
+        split_special_tokens=True,
         return_tensors="pt",
         verbose=False,
     ).input_ids[0]

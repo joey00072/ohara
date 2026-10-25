@@ -112,7 +112,7 @@ def write_token_bin(
     def tokenize(batch: list[str]) -> None:
         """Encode a batch of documents into `pending`, each prefixed with BOS."""
         nonlocal total_documents, pending_tokens
-        encoded = tokenizer(batch, add_special_tokens=False)["input_ids"]
+        encoded = tokenizer(batch, add_special_tokens=False, split_special_tokens=True)["input_ids"]
         for ids in encoded:
             block = np.empty(len(ids) + 1, dtype=token_dtype)
             block[0] = boundary_token_id

@@ -42,7 +42,7 @@ class _BinTokenizer:
     def get_vocab(self):
         return {chr(code): code for code in range(256)}
 
-    def __call__(self, batch, add_special_tokens=False):
+    def __call__(self, batch, add_special_tokens=False, **kwargs):
         return {"input_ids": [[ord(character) for character in text] for text in batch]}
 
 

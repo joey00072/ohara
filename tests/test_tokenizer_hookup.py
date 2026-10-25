@@ -30,7 +30,7 @@ class DummyTokenizer:
     def vocab_size(self):
         return 32
 
-    def encode(self, text, add_special_tokens=True):
+    def encode(self, text, add_special_tokens=True, **kwargs):
         return [3, 4, 5]
 
     def __call__(self, text, max_length=None, truncation=False):
@@ -168,7 +168,7 @@ class TokenizerHookupTests(unittest.TestCase):
 
     def test_real_hf_streaming_workers_cover_one_and_two_source_shards(self):
         class IdTokenizer(DummyTokenizer):
-            def encode(self, text, add_special_tokens=False):
+            def encode(self, text, add_special_tokens=False, **kwargs):
                 return [int(text)] * 3
 
         for shard_count in (1, 2):

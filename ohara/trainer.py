@@ -403,11 +403,6 @@ class Trainer:
             metrics["bytes"] = bytes_count
         return metrics
 
-    @torch.no_grad()
-    def calculate_loss(self, dataloader: DataLoader, num_batches: int) -> torch.Tensor:
-        metrics = self.evaluate(dataloader, num_batches)
-        return torch.tensor(metrics["loss"], device=self.engine.device)
-
     def log_function(
         self,
         idx: int,

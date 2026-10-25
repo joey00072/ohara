@@ -673,6 +673,10 @@ def _run(cleanup: ExitStack) -> None:
             "val_bpb": final.get("bpb", float("nan")),
             "val_bits_per_token": final["bits_per_token"],
             "train_time_sec": training_wall_time,
+            # Optimizer-step time only: excludes evals, checkpoint saves, and the
+            # first timing_warmup_steps steps (compilation and allocator warmup).
+            "step_time_sec": trainer.total_training_time_s,
+            "timed_steps": trainer.timed_steps,
         }
         result_path = Path(args.result_json)
         result_path.parent.mkdir(parents=True, exist_ok=True)
@@ -682,10 +686,11 @@ def _run(cleanup: ExitStack) -> None:
             os.replace(temporary, result_path)
         finally:
             temporary.unlink(missing_ok=True)
-    # Give remote-stream cleanup callbacks a chance to finish before CPython
-    # tears down extension-module thread states. This applies regardless of the
-    # accelerator: the readers and tokenizer workers live on the CPU.
-    time.sleep(5.0)
+    if not use_token_bins:
+        # Give remote-stream cleanup callbacks a chance to finish before CPython
+        # tears down extension-module thread states. This applies regardless of the
+        # accelerator: the readers and tokenizer workers live on the CPU.
+        time.sleep(5.0)
 
 
 if __name__ == "__main__":

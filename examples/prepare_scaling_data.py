@@ -101,12 +101,13 @@ def _count_batch_tokens(tokenizer, texts: list[str]) -> int:
         encoded = tokenizer(
             texts,
             add_special_tokens=False,
+            split_special_tokens=True,
             return_attention_mask=False,
             return_token_type_ids=False,
         )
         return sum(len(token_ids) + 1 for token_ids in encoded["input_ids"])
     return sum(
-        len(tokenizer.encode(text, add_special_tokens=False)) + 1 for text in texts
+        len(tokenizer.encode(text, add_special_tokens=False, split_special_tokens=True)) + 1 for text in texts
     )
 
 

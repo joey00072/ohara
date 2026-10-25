@@ -331,7 +331,9 @@ class StreamingTextDataset(DataParallelIterableDataset, IterableDataset):
                     continue
                 yielded_document = True
                 token_buffer.append(self.boundary_token_id)
-                token_buffer.extend(self.tokenizer.encode(text, add_special_tokens=False))
+                token_buffer.extend(
+                    self.tokenizer.encode(text, add_special_tokens=False, split_special_tokens=True)
+                )
             if not yielded_document:
                 if worker is not None:
                     return

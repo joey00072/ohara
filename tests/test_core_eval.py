@@ -21,7 +21,7 @@ class DummyTokenizer:
     def get_bos_token_id(self):
         return self.bos_token_id
 
-    def encode(self, text, add_special_tokens=False):
+    def encode(self, text, add_special_tokens=False, **kwargs):
         return [ord(ch) + 3 for ch in text]
 
     def decode(self, ids, skip_special_tokens=False):

@@ -331,7 +331,6 @@ def run() -> None:
         if tracker:
             tracker.finish()
     engine.close()
-    time.sleep(2.0)
 
 
 if __name__ == "__main__":

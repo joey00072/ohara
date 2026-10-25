@@ -22,7 +22,7 @@ stage_split = prepare_scaling_data.stage_split
 
 
 class _Tokenizer:
-    def encode(self, text, add_special_tokens=False):
+    def encode(self, text, add_special_tokens=False, **kwargs):
         assert not add_special_tokens
         return text.split()
 
@@ -35,6 +35,7 @@ class _BatchTokenizer:
         self.calls += 1
         assert kwargs == {
             "add_special_tokens": False,
+            "split_special_tokens": True,
             "return_attention_mask": False,
             "return_token_type_ids": False,
         }

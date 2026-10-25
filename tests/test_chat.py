@@ -23,6 +23,7 @@ from ohara.chat import (
 )
 from ohara.chat_engine import ChatEngine, SamplingConfig, config_from_state_dict, sample_next_token
 from ohara.models.llama import Config, Llama
+from ohara import sft
 from ohara.sft import ConversationDataset, render_multiple_choice
 from ohara.webui.server import create_server
 
@@ -669,6 +670,32 @@ def test_finite_sft_empty_shard_still_terminates():
     dataset = ConversationDataset([{"messages": []}], chat_tokenizer(), max_length=16,
                                   infinite=False, data_rank=1, data_world_size=2)
     assert list(dataset) == []
+
+
+def test_sft_validation_never_reads_benchmark_test_sets(monkeypatch):
+    loaded = []
+
+    def fake_load(name, config, split, cache_dir):
+        loaded.append((name, split))
+        if name == "openai/gsm8k":
+            return [{"question": f"q{i}", "answer": f"a{i}"} for i in range(500)]
+        if name == "cais/mmlu":
+            return [{"question": "q", "choices": ["x", "y"], "answer": 0, "subject": "s"}]
+        return [{"messages": [{"role": "user", "content": "hi"},
+                              {"role": "assistant", "content": "yo"}]}]
+
+    monkeypatch.setattr(sft, "_load", fake_load)
+    train = sft.build_mixture(split="train", mmlu_epochs=0, gsm8k_epochs=2)
+    val = sft.build_mixture(split="val")
+    assert ("openai/gsm8k", "test") not in loaded and ("cais/mmlu", "test") not in loaded
+
+    def gsm8k_questions(conversations):
+        prompts = (c["messages"][0]["content"] for c in conversations)
+        return {p for p in prompts if isinstance(p, str) and p[1:].isdigit()}
+
+    held_out = gsm8k_questions(val)
+    assert len(held_out) == sft.GSM8K_VAL_ROWS
+    assert held_out.isdisjoint(gsm8k_questions(train))
 
 
 if __name__ == "__main__":

@@ -86,7 +86,7 @@ class CountingTokenizer:
     name_or_path = "counting"
     calls = 0
 
-    def encode(self, text, add_special_tokens=False):
+    def encode(self, text, add_special_tokens=False, **kwargs):
         self.calls += 1
         return [int(text)] * 7
 

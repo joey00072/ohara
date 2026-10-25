@@ -467,8 +467,6 @@ def _run(cleanup: ExitStack) -> None:
             result_path.parent.mkdir(parents=True, exist_ok=True)
             result_path.write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
 
-    time.sleep(2.0)
-
 
 if __name__ == "__main__":
     run()

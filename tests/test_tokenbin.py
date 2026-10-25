@@ -43,7 +43,7 @@ class FakeTokenizer:
     def get_vocab(self):
         return dict(self._vocab)
 
-    def __call__(self, batch, add_special_tokens=False):
+    def __call__(self, batch, add_special_tokens=False, **kwargs):
         return {"input_ids": [[self._vocab[c] for c in text if c in self._vocab] for text in batch]}
 
 
@@ -321,6 +321,19 @@ def test_fast_tokenizer_fingerprint_survives_save_and_batch_settings(tmp_path):
     assert tokenizer_fingerprint(restored) == fingerprint
     restored.backend_tokenizer.pre_tokenizer = pre_tokenizers.ByteLevel()
     assert tokenizer_fingerprint(restored) != fingerprint
+
+
+def test_special_token_text_in_documents_is_not_a_control_token(tmp_path):
+    backend = Tokenizer(models.WordLevel({"<unk>": 0, "a": 1, "<|endoftext|>": 2}, unk_token="<unk>"))
+    backend.pre_tokenizer = pre_tokenizers.Whitespace()
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, unk_token="<unk>",
+                                       eos_token="<|endoftext|>")
+    path = tmp_path / "train.bin"
+    metadata = write_token_bin(["a <|endoftext|> a"], tokenizer, path, log=False)
+    ids = np.fromfile(path, dtype=metadata["dtype"]).tolist()
+    # Only the document boundary is the real EOS id; the literal text is split.
+    assert ids.count(tokenizer.eos_token_id) == 1
+    assert ids[0] == tokenizer.eos_token_id
 
 
 if __name__ == "__main__":

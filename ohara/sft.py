@@ -166,6 +166,10 @@ def mmlu_conversations(
     return conversations
 
 
+# GSM8K train rows held out from SFT training to serve as its validation set.
+GSM8K_VAL_ROWS = 420
+
+
 def build_mixture(
     *,
     split: str = "train",
@@ -197,22 +201,24 @@ def build_mixture(
             conversations.extend(
                 mmlu_conversations("auxiliary_train", limit=mmlu_limit, cache_dir=cache_dir)
             )
-        for _ in range(gsm8k_epochs):
-            conversations.extend(
-                gsm8k_conversations("train", limit=gsm8k_limit, cache_dir=cache_dir)
-            )
+        if gsm8k_epochs:
+            gsm8k = gsm8k_conversations("train", cache_dir=cache_dir)[:-GSM8K_VAL_ROWS]
+            for _ in range(gsm8k_epochs):
+                conversations.extend(gsm8k[:gsm8k_limit])
     else:
         # Validation keeps roughly the training proportions so val loss stays
-        # comparable across the run rather than drifting with the mixture.
+        # comparable across the run rather than drifting with the mixture. It
+        # never reads the MMLU or GSM8K test sets, which stay clean for
+        # benchmark evaluation; GSM8K has no validation split, so the tail of
+        # its train split is held out instead.
         conversations.extend(
             smoltalk_conversations("test", limit=smoltalk_limit, cache_dir=cache_dir)
         )
         conversations.extend(
-            mmlu_conversations("test", limit=mmlu_limit or 5_200, cache_dir=cache_dir)
+            mmlu_conversations("validation", limit=mmlu_limit, cache_dir=cache_dir)
         )
-        conversations.extend(
-            gsm8k_conversations("test", limit=gsm8k_limit or 420, cache_dir=cache_dir)
-        )
+        gsm8k = gsm8k_conversations("train", cache_dir=cache_dir)[-GSM8K_VAL_ROWS:]
+        conversations.extend(gsm8k[:gsm8k_limit])
 
     if not conversations:
         raise RuntimeError(f"SFT {split} mixture is empty")

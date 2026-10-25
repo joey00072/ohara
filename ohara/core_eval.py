@@ -37,7 +37,7 @@ def _get_bos_token_id(tokenizer) -> int:
 def _encode_text(tokenizer, text: str) -> list[int]:
     if hasattr(tokenizer, "encode"):
         try:
-            return list(tokenizer.encode(text, add_special_tokens=False))
+            return list(tokenizer.encode(text, add_special_tokens=False, split_special_tokens=True))
         except TypeError:
             return list(tokenizer.encode(text))
     raise TypeError("Tokenizer must provide an encode method")
