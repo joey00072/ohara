@@ -168,8 +168,12 @@ class Feistel:
 
 
 class _Source:
-    def __init__(self, name: str, parts: list[Path], seq_len: int, seed: int, exclude: dict | None = None):
-        self.name, self.seed = name, seed
+    """``skip`` windows of the source's read order are passed over first: a new run (mid-training)
+    continues each source exactly where an earlier run with the same parts and seed stopped."""
+
+    def __init__(self, name: str, parts: list[Path], seq_len: int, seed: int, exclude: dict | None = None,
+                 skip: int = 0):
+        self.name, self.seed, self.skip = name, seed, int(skip)
         self.parts = [_Part(p, seq_len, (exclude or {}).get(f"{name}/{p.name}")) for p in parts]
         self.offsets = np.cumsum([0] + [p.windows for p in self.parts])
         self.windows = int(self.offsets[-1])
@@ -185,7 +189,7 @@ class _Source:
     def read(self, k: int) -> np.ndarray:
         if self.windows == 0:
             raise ValueError(f"source {self.name!r} is in the mixture but has no complete shards")
-        epoch, position = divmod(k, self.windows)
+        epoch, position = divmod(k + self.skip, self.windows)
         part = int(np.searchsorted(self.offsets, position, side="right")) - 1
         index = position - int(self.offsets[part])
         return self.parts[part].read(self._permutation(part, epoch)(index))
@@ -218,7 +222,11 @@ class MixtureBatches:
         exclude = _exclusions(manifest.get("exclude"), root)
         self.seq_len, self.micro_batch, self.rank, self.world, self.seed = seq_len, micro_batch, rank, world, seed
         self.names = list(manifest["sources"])
-        self.sources = [_Source(name, [root / p for p in manifest["sources"][name]], seq_len, seed, exclude)
+        self.skip = {name: int(n) for name, n in (manifest.get("skip") or {}).items()}
+        if unknown := set(self.skip) - set(self.names):
+            raise ValueError(f"skip names unknown sources {sorted(unknown)}")
+        self.sources = [_Source(name, [root / p for p in manifest["sources"][name]], seq_len, seed, exclude,
+                                self.skip.get(name, 0))
                         for name in self.names]
         self.phases, self.phase_starts = [], []
         for phase in manifest["phases"]:
@@ -325,7 +333,8 @@ class MixtureBatches:
         started = self._phase(self.sequences) + 1
         return {"sequences": self.sequences, "seq_len": self.seq_len, "seed": self.seed, "shuffle": SHUFFLE,
                 "phases": [[s, w.tolist()] for s, w in zip(self.phase_starts[:started], self.phases[:started])],
-                "parts": self._layout(), "consumed": self.consumed()}
+                "parts": self._layout(), "consumed": self.consumed(), "skip": dict(self.skip),
+                "names": list(self.names)}
 
     def load_state_dict(self, state: dict) -> None:
         """Restore ``sequences``. Checks the data the run has already seen is unchanged:
@@ -337,9 +346,18 @@ class MixtureBatches:
         if state["seq_len"] != self.seq_len or state["seed"] != self.seed:
             raise ValueError(f"data state seq_len/seed {state['seq_len']}/{state['seed']} "
                              f"!= {self.seq_len}/{self.seed}")
+        if state.get("skip", {}) != self.skip:
+            raise ValueError(f"data state skip {state.get('skip', {})} != manifest skip {self.skip}")
+        # Sources may be appended to the manifest later (mid-training adds new data at a later phase):
+        # started phases are compared by source name, and a new source must have weight 0 in them.
+        saved_names = state.get("names", self.names[:len(state["phases"][0][1])] if state["phases"] else [])
+        if self.names[:len(saved_names)] != list(saved_names):
+            raise ValueError(f"sources may only be appended: saved {saved_names}, now {self.names}")
         for i, (start, weights) in enumerate(state["phases"]):
-            if (i >= len(self.phases) or start != self.phase_starts[i]
-                    or not np.allclose(weights, self.phases[i])):
+            if i >= len(self.phases) or start != self.phase_starts[i]:
+                raise ValueError(f"phase {i} changed after it started: saved {start} {weights}")
+            current = self.phases[i]
+            if (not np.allclose(weights, current[:len(weights)]) or np.any(current[len(weights):] > 0)):
                 raise ValueError(f"phase {i} changed after it started: saved {start} {weights}")
         current = self._layout()
         for name, saved in state["parts"].items():

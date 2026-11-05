@@ -140,6 +140,10 @@ class CheckpointSection:
     async_save: bool = True
     async_mode: str = "thread"  # "process": writer process, needs /dev/shm >= the local state
     resume: str = "auto"  # auto (newest full or temporary checkpoint in dir), none, or a step directory
+    # Start a new run (mid-training, context extension) from another run's full checkpoint: model and
+    # optimizer state (Muon momentum included) are loaded; step, schedule and data position start fresh.
+    # Only used when this run's own dir has no checkpoint yet, so restarts resume normally.
+    init_from: str = ""
     milestones: tuple = (0.25, 0.5, 0.75, 1.0)  # fractions of total steps, plus the pre-decay step
 
 

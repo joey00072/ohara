@@ -293,7 +293,20 @@ class Trainer:
             path = Path(c.resume)
         if path is not None:
             self.load(path)
+        elif c.init_from:
+            self.init_from(Path(c.init_from))
         return path
+
+    def init_from(self, path):
+        """Model + optimizer from another run's full checkpoint; step 0, fresh schedule and data."""
+        start = time.time()
+        self.resilience.phase("restore", self.cfg.resilience.restore_grace_s)
+        self.run.discard_prefetch()
+        ckpt.materialize_state(self.optimizer)
+        meta = ckpt.Checkpointer(path.parent, self.model, self.optimizer, self.mesh).load(path)
+        self.resilience.restored(0, time.time() - start, path=str(path), from_world=meta["world"])
+        self.event("init_from", {"path": str(path), "source_step": meta["step"],
+                                 "source_tokens": meta["tokens"], "from_world": meta["world"]})
 
     def load(self, path):
         start = time.time()

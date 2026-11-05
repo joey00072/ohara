@@ -358,3 +358,72 @@ def test_decontam_ignores_ngrams_without_letters(dc):
     numbers = " ".join(str(i) for i in range(1, 30))
     assert _grams(dc, numbers).size == 0
     assert _grams(dc, numbers + " and then the count stops here today").size > 0
+
+
+def test_skip_continues_an_earlier_run(tmp_path):
+    """A manifest ``skip`` makes a fresh run read exactly what an earlier run (same parts and
+    seed) would have read next, and is pinned in the data state."""
+
+    import numpy as np
+    import pytest
+
+    from ohara.pretrain.data import MixtureBatches
+
+    root = tmp_path / "tokens"
+    for name in ("a", "b"):
+        part = root / name / "part-000"
+        part.mkdir(parents=True)
+        for i in range(3):
+            tokens = np.arange(i * 10_000, i * 10_000 + 4096 * 40, dtype=np.uint32) + (0 if name == "a" else 7)
+            tokens.tofile(part / f"{i:06d}.bin")
+            (part / f"{i:06d}.json").write_text("{}")
+    sources = {"a": ["a/part-000"], "b": ["b/part-000"]}
+    phases = [{"start_tokens": 0, "weights": {"a": 0.5, "b": 0.5}}]
+    first = MixtureBatches({"root": str(root), "sources": sources, "phases": phases}, 64, 2, 0, 1, prefetch=0)
+    for _ in range(25):
+        next(first)
+    consumed = first.consumed()
+    reads = {name: [first.sources[i].read(consumed[name] + j).tolist() for j in range(5)]
+             for i, name in enumerate(first.names)}
+    second = MixtureBatches({"root": str(root), "sources": sources, "phases": phases, "skip": consumed},
+                            64, 2, 0, 1, prefetch=0)
+    for i, name in enumerate(second.names):
+        assert [second.sources[i].read(j).tolist() for j in range(5)] == reads[name]
+    state = second.state_dict()
+    assert state["skip"] == consumed
+    third = MixtureBatches({"root": str(root), "sources": sources, "phases": phases}, 64, 2, 0, 1, prefetch=0)
+    with pytest.raises(ValueError, match="skip"):
+        third.load_state_dict(state)
+
+
+def test_sources_can_be_appended_for_a_later_phase(tmp_path):
+    """Mid-training adds new sources at a later phase: the restart accepts the appended source
+    (weight 0 in started phases) and reproduces the same batches up to the new phase."""
+    import numpy as np
+    import pytest
+
+    from ohara.pretrain.data import MixtureBatches
+
+    root = tmp_path / "tokens"
+    for name in ("a", "b", "c"):
+        part = root / name / "part-000"
+        part.mkdir(parents=True)
+        for i in range(2):
+            (np.arange(4096 * 30, dtype=np.uint32) + i * 100 + ord(name)).tofile(part / f"{i:06d}.bin")
+            (part / f"{i:06d}.json").write_text("{}")
+    base = {"root": str(root), "sources": {"a": ["a/part-000"], "b": ["b/part-000"]},
+            "phases": [{"start_tokens": 0, "weights": {"a": 0.5, "b": 0.5}}]}
+    first = MixtureBatches(base, 64, 2, 0, 1, prefetch=0)
+    for _ in range(10):
+        next(first)
+    state = first.state_dict()
+    expected = [[np.asarray(t).tolist() for t in next(first)] for _ in range(5)]
+    grown = {"root": str(root), "sources": {"a": ["a/part-000"], "b": ["b/part-000"], "c": ["c/part-000"]},
+             "phases": [{"start_tokens": 0, "weights": {"a": 0.5, "b": 0.5}},
+                        {"start_tokens": 64 * 1024 * 1000, "weights": {"a": 0.3, "b": 0.3, "c": 0.4}}]}
+    second = MixtureBatches(grown, 64, 2, 0, 1, prefetch=0)
+    second.load_state_dict(state)
+    assert [[np.asarray(t).tolist() for t in next(second)] for _ in range(5)] == expected
+    inserted = dict(grown, sources={"c": ["c/part-000"], "a": ["a/part-000"], "b": ["b/part-000"]})
+    with pytest.raises(ValueError, match="appended"):
+        MixtureBatches(inserted, 64, 2, 0, 1, prefetch=0).load_state_dict(state)
