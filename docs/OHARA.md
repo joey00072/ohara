@@ -3,26 +3,21 @@
 **Stage 1 technical report.** Model: `ohara` `HybridCED`, depth 28. Trained 2026-11-04 to
 2026-11-05 on one GB300 NVL72 domain (32 -> 36 -> 72 GPUs).
 
-| Artifact | Location |
+**Released artifacts** (all uploads complete as of 2026-11-05 15:10 UTC):
+
+| Repo | Contents |
 |---|---|
-| bf16 weights | `joey00072/ohara-d28-a1b-stage1` |
-| Full resumable state | `joey00072/ohara-d28-a1b-stage1-state` |
-| W&B project | `joey00072/ohara-pretrain` |
+| `joey00072/ohara-d28-a1b-stage1` (weights) | `main` = final step 42,385. Branches `step-042385`, `step-038146` (90%), `step-033908` (80%). Tags `final` (42,385) and `pre_decay` (29,669). The 10-60% milestone branches were rotated out (newest 3 kept). Weights are bf16, except the n-gram tables of the two exports made from full checkpoints, which are fp32 (section 8.6). |
+| `joey00072/ohara-d28-a1b-stage1-state` (full resumable state) | `checkpoints/step_00042385` (final), `step_00041197`, `step_00038880`, and the pinned `step_00029669` (`pre_decay`). Each includes optimizer state, data position and RNG, plus `run/`: run config, data manifest, code tarball and launch command. |
 
-Hub state at the time of writing:
+**W&B** (project `joey00072/ohara-pretrain`):
 
-- **Model repo:** the 10-90% bf16 milestones (newest 3 kept).
-- **State repo:** steps 36,573 / 38,880 / 41,197, plus the pinned `pre_decay` (29,669).
-- **Pending:** the final step-42,385 state upload, and the bf16 exports of `pre_decay` and the
-  final step, which are deferred to a large-memory job (section 8.6).
-
-The run is logged as three W&B runs:
-
-| W&B run | Content |
+| Run | Content |
 |---|---|
 | `stage1-d28-20261104-1559` | 32/36 GPUs |
-| `stage1-d28-72g` | first 72-GPU segment |
-| `stage1-d28` | full history imported from logs, then live; plotted against `train/step` |
+| `stage1-d28-72g` | First 72-GPU segment |
+| `stage1-d28` | Full history imported from logs, then live; x-axis `train/step` |
+| `stage1-d28-ops` | Uploader and GPU telemetry |
 
 ## Abstract
 
@@ -42,25 +37,25 @@ to this regime.
 
 It was trained for 300B tokens of an open English/code/math mix with Muon, using a
 constant-then-decay schedule (WSD, 30% decay). By our model-FLOP estimator that is about
-2.43e21 training FLOPs. The stack ran at 68k tokens/s/GPU (22% MFU by that estimator, 20.3% by
-6N) on 72 GPUs.
+2.43e21 training FLOPs. The stack ran at 68k tokens/s/GPU on 72 GPUs: 22% MFU by that estimator,
+20.3% by 6N.
 
 **Results.**
 
 - **Validation:** at step 42,000, the model reaches 0.584 bits/byte pooled over 17 held-out
-  sources (0.575 averaged per source).
+  sources.
 - **Benchmarks:** the in-training 7-task average (HellaSwag, ARC-E/C, PIQA, WinoGrande, BoolQ,
   MMLU-cloze) is 0.695 at the final step, up from 0.638 at the pre-decay checkpoint.
-- **Against Qwen3 base models**, under different evaluation protocols (section 6), our point
-  estimates:
-  - are clearly above Qwen3-1.7B-Base on HellaSwag and PIQA;
-  - are within noise of Qwen3-1.7B-Base on ARC-E/C and WinoGrande;
-  - match Qwen3-8B on HellaSwag;
-  - trail Qwen3-4B and Qwen3-8B on most other tasks.
-- **BoolQ** is well below every Qwen3 model and was not decontaminated.
+- **Against Qwen3 base models**, under different evaluation protocols and with differences
+  counted as resolved only beyond about two combined standard errors (section 6):
+  - above Qwen3-1.7B-Base on HellaSwag and PIQA;
+  - above Qwen3-4B-Base on HellaSwag;
+  - unresolved against Qwen3-8B on HellaSwag and PIQA;
+  - below Qwen3-4B/8B on ARC-C and BoolQ, and below Qwen3-8B on ARC-E and WinoGrande.
+- **BoolQ** is the weakest result and was not decontaminated.
 
-This is a stage-1 report. Context extension, full offline evaluation and controlled ablations of
-the production choices are future work (section 10).
+This is a stage-1 report. Context extension, a paired offline evaluation and controlled ablations
+of the production choices are future work (section 10).
 
 ## 1. Motivation
 
@@ -74,21 +69,22 @@ The goal was the best model obtainable in about one day of one NVL72 rack, measu
 These were **design hypotheses** drawn from prior work, not results of this report:
 
 1. **Most attention can be local.** Sliding-window layers with a few global layers are reported
-   to approach full-attention quality (Mistral/Gemma-style SWA, HySparse). Sparse layers that
-   *reuse* a global layer's KV and selection add long-range access with no extra KV cache
-   (HySparse2). We ran no full-attention baseline and no long-context recall evaluation in
-   stage 1.
-2. **Parameters are cheaper than FLOPs.** A fine-grained MoE and large hashed n-gram tables
-   (Engram-style) add capacity at small per-token compute. The cost is memory: the model holds
-   24B parameters, about 3x Qwen3-8B.
-3. **Optimizer and stability choices transfer.** Muon with Moonlight scaling, the Qwen3.8
-   optimizer layout, gated attention and GatedNorm were adopted from published reports. The
-   learning rates were tuned by a proxy ladder (section 3), but clipping, z-loss and the
-   auxiliary loss were not swept.
+   to approach full-attention quality. Sparse layers that *reuse* a global layer's KV and
+   selection add long-range access with no extra KV cache (HySparse2 [1]). We ran no
+   full-attention baseline and no long-context recall evaluation in stage 1.
+2. **Parameters are cheaper than FLOPs.** A fine-grained MoE and large hashed n-gram tables add
+   capacity at small per-token compute. The cost is memory: the model holds 24B parameters, about
+   3x Qwen3-8B.
+3. **Optimizer and stability choices transfer.** Muon with Moonlight scaling [4], the Qwen3.8
+   optimizer layout [2], gated attention and GatedNorm were adopted from published reports.
+   - Learning rates were tuned with a proxy ladder (section 3).
+   - Gradient clipping (1.0 vs 0.5) was checked on proxies.
+   - z-loss and the auxiliary loss were not swept.
+   - None of these were ablated at production scale.
 
 **Architecture search.** We ran an ablation search at depths 4-16, 1e17-3e18 FLOPs and 2k-32k
-context, with the GPT-2 tokenizer. The baseline was a Qwen3.8-style hybrid of Gated DeltaNet and
-gated full attention. Logs are on the `research` branch: `docs/hybrid_arch_search.md`,
+context, with the GPT-2 tokenizer. The baseline was the Qwen3.8-Next hybrid [2]: Gated DeltaNet
+plus gated full attention. Logs are on the `research` branch: `docs/hybrid_arch_search.md`,
 `examples/arch_search.py` and `scripts/ladder/`.
 
 Against that baseline, the final variant (256 experts, 16x n-gram tables, forced local window):
@@ -107,14 +103,14 @@ The search therefore supports "competitive with a strong hybrid baseline", not "
 | Layers | 28 = 14 encoder + 14 decoder |
 | Layout | `SSSSSFSSSSSSSF` (encoder) + `GPPPPPGPPPPPGP` (decoder) |
 | Attention | 1 KV head everywhere (MQA); partial RoPE on 32 of 128 dims, theta 10,000, on **all** layer kinds; QK-norm; sigmoid output gate |
-| Vocabulary | Qwen3, 151,936 (padded); untied embedding and LM head |
+| Vocabulary | Qwen3 [3], 151,936 (padded); untied embedding and LM head |
 | MoE (every layer) | 256 routed experts (top-8) + 1 shared expert with a sigmoid gate; SwiGLU, width 448; quantile balancing + aux loss 1e-3 |
 | N-gram | 2 modules (layers 2 and 16); 2- and 3-grams, 4 hash heads per order; about 12.5M rows of 224 dims per module |
 | Residual | mHC, 4 streams, identity mixing; per-token sigmoid read/write gates |
 | Norms | RMSNorm; GatedNorm on block inputs (bottleneck 224) |
 | Parameters | 23.85B total: 17.70B transformer matrices + 5.60B n-gram + 0.27B embedding + 0.27B head |
 | Active per token | 0.978B backbone matrices; 1.250B with the LM head (lookups excluded) |
-| Training FLOPs/token | 7.50 GFLOP (6 x 1.25B matmul) or 8.11 GFLOP including attention and selection (estimator in `HybridCED.estimate_flops`) |
+| Training FLOPs/token | 7.50 GFLOP (6 x 1.25B matmul) or 8.11 GFLOP including attention and selection (`HybridCED.estimate_flops`; this charges F/G layers for all 4,096 keys rather than the causal half, about 0.22 GFLOP/token) |
 
 **Layer kinds.** Defined in `ohara/models/hybrid/config.py`:
 
@@ -122,19 +118,20 @@ The search therefore supports "competitive with a strong hybrid baseline", not "
 - **F: full causal attention** with its own K/V, at encoder layers 6 and 14. F layers give the
   encoder global mixing.
 - **G: global decoder attention.** With `bridge=last`, every G layer projects its K/V from the
-  final encoder output (as in DeepSeek-V4.1's CED). The decoder therefore attends to a fixed,
-  fully contextualised memory. Each G layer also computes a top-k (k=256) token *selection*
-  from its attention scores.
+  final encoder output (the causal encoder-decoder idea of DeepSeek-V4.1). The decoder therefore
+  attends to a fixed, fully contextualised memory. Each G layer also computes a top-k (k=256)
+  token *selection* from its attention scores.
 - **P: token-sparse attention.** It reuses the latest G layer's K/V and selection, attending to
-  the 256 selected tokens plus a forced recent window of 128 (`decoder_local=forced`,
-  HySparse2). There is no separate SWA branch, so P layers add no KV cache.
+  the 256 selected tokens plus a forced recent window of 128 (`decoder_local=forced`, HySparse2
+  [1]). There is no separate SWA branch, so P layers add no KV cache.
 
 **Departures from HySparse2:**
 
-- **RoPE on global layers.** Partial RoPE is used on F/G/P layers (`global_rope=true`). In our
-  16k ablation, NoPE globals were clearly worse (1.1029 vs 1.0794 bpb at d6).
-- **Gated attention.** We use a sigmoid output gate (Qwen3.8) instead of attention sinks. We did
-  not ablate sinks.
+- **RoPE on global layers.** Partial RoPE is used on F/G/P layers (`global_rope=true`). In the
+  16k ablation at d6, NoPE globals scored 1.1029 bpb against the RoPE baseline's 1.074
+  (3-seed mean).
+- **Gated attention.** We use a sigmoid output gate [2] instead of attention sinks. We did not
+  ablate sinks.
 
 **mHC identity residual.**
 
@@ -143,21 +140,22 @@ The search therefore supports "competitive with a strong hybrid baseline", not "
   streams.
 - The stream-mixing matrix is fixed to identity, as in HySparse2.
 
-**Why these choices.** All numbers are from `docs/hybrid_arch_search.md`, on proxy models.
+**Why these choices.** All numbers are from `docs/hybrid_arch_search.md`, on proxy models, mostly
+single seeds.
 
 | Choice | Evidence |
 |---|---|
 | **mHC-identity residual** | Beats Qwen's gated 4-branch residual by 0.006-0.009 bpb. Sinkhorn mixing adds nothing over identity; a single stream is worst. |
-| **Forced local window in P layers** (no own-KV SWA branch) | -0.0017 bpb at 2k but +0.001 at 16k and +0.003 at 32k vs the gated SWA branch. Chosen for KV simplicity at a 0.001-0.003 bpb cost at 16-32k; the doc's own recommendation for long-context targets was the gated branch. |
+| **Forced local window in P layers** (no own-KV SWA branch) | Against the gated SWA branch: -0.0017 bpb at 2k but +0.001 at 16k and +0.003 at 32k (1e18, d12); +0.005 at 16k (d6); and an early finding that the forced window alone loses 0.009. The search concluded that the gated branch matters at long context. We chose the forced window for KV simplicity, **against** that long-context evidence, at an estimated 0.001-0.009 bpb cost. |
 | **CED bridging** (`bridge=last`) | About neutral in quality (-0.0003 without it, 2 seeds). Kept for its intended inference property: the decoder reads a fixed encoder memory. A shallow encoder starves the decoder at long context, hence the 14/14 split. The prefill saving is not implemented or measured here. |
-| **Top-k budget** | At 2k, k from 64 to 512 is within 0.002 bpb. Selection is not exercised at short context. |
+| **Top-k budget** | At 2k, k from 64 to 512 is within 0.002 bpb. P layers see 9-31% of a 2k context, so selection is active, but the tested budgets made little measured difference. |
 | **Expert width 448** | 512 costs 6.4% more FLOPs for no measurable gain. |
 
 ## 3. Training recipe
 
 Learning rates come from a proxy ladder (d8/d12/d16, 0.25-4B tokens) with width transfer under
-Moonlight scaling (`docs/pretrain/hparams.md` on `research`). The ladder predicted 0.724 bpb at
-300B on its proxy data and tokenizer. That prediction does not transfer to this mix, so only
+Moonlight scaling [4] (`docs/pretrain/hparams.md` on `research`). The ladder predicted 0.724 bpb
+at 300B on its proxy data and tokenizer. That prediction does not transfer to this mix, so only
 the LR optima and the schedule shape were used.
 
 | | |
@@ -166,10 +164,18 @@ the LR optima and the schedule shape were used.
 | Global batch | 7,077,888 tokens (1,728 sequences); constant across 32/36/72 GPUs |
 | Steps / tokens | 42,385 / 299.996B |
 | Schedule | 1000-step linear warmup; constant; 1-sqrt decay to 0 over the last 30% (from step 29,669). The ladder recommended 20% and found 25-30% no worse. |
-| Muon | All hidden matrices, including experts. LR 3e-3 in Moonlight units (0.2 sqrt(max(A,B))); WD 0.1; momentum 0.85 -> 0.95 over 300 steps; Polar Express orthogonalization distributed across ranks; q/k/v orthogonalized per head (Qwen3.8 layout). |
+| Muon | All hidden matrices, including experts. LR 3e-3 in Moonlight units (0.2 sqrt(max(A,B))); WD 0.1; momentum 0.85 -> 0.95 over 300 steps; Polar Express orthogonalization [5] distributed across ranks; q/k/v orthogonalized per head (Qwen3.8 layout [2]). |
 | AdamW | Effective rates; the launch flags are these x sqrt(1792/768). Small matrices (routers, attention and shared-expert gates, GatedNorm and mHC projections): 2.6e-3, WD 0.025. LM head: 5.2e-3. Embedding and n-gram: 0.196 (n-gram WD 0). Norms and scalars: 5e-3. |
-| Clipping / losses | Grad clip 0.5 (adopted, not tuned); z-loss 1e-4; router aux 1e-3 |
+| Clipping / losses | Grad clip 0.5; z-loss 1e-4; router aux 1e-3 |
 | Precision | bf16 compute with fp32 masters and reductions. LM head in FP8 (E4M3/E5M2) during the constant phase, switched to bf16 at the decay start. |
+
+**Stability.**
+
+- No steps were skipped and no rollbacks occurred.
+- The health monitor raised 10 gradient-norm spike alerts. The largest were 2.41 (z=19.1) at
+  step 5,422 and 1.63 (z=22.8) at step 33,255. Clipping at 0.5 absorbed all of them, and training
+  loss showed no corresponding spikes.
+- Curves are in W&B run `stage1-d28` (`train/loss`, `train/grad_norm`, `val/*`, `bench/*`).
 
 ## 4. Data
 
@@ -182,26 +188,28 @@ the LR optima and the schedule shape were used.
   | Web | DCLM, FineWeb-Edu |
   | Documents and academic | olmOCR PDFs, arXiv, peS2o, Wikipedia |
   | Q&A and books | StackExchange, books |
-  | Code | Stack-Edu (via Dolma 3), code-web |
+  | Code | Stack-Edu (via Dolma 3 [7]), code-web |
   | Math | FineMath, FineMath-4+, MegaMath-web-pro |
-  | Decay only | Dolmino |
+  | Decay only | Dolmino [7] |
 
   412.6B tokens were tokenized. At these proportions, the first source repeats at about 308.6B
-  cumulative tokens.
+  cumulative tokens. Source definitions are in `scripts/data/sources.py`.
 - **Mix** (manifest `stage1.json`):
 
   | Phase | Weights |
   |---|---|
   | Stable (0-210B) | DCLM 35%, FineWeb-Edu 26%, Stack-Edu 13%, PDFs 5%, FineMath 5%, peS2o 3%, StackExchange 3%, MegaMath 3%, arXiv 2%, books 2%, code-web 2%, wiki 1% |
   | Decay (210-300B) | FineWeb-Edu 21%, DCLM 20%, Dolmino 15%, Stack-Edu 14.5%, PDFs 5%, FineMath 4%, FineMath-4+ 3.5%, MegaMath 3.5%, arXiv 3.1%, peS2o 3%, StackExchange 3%, books 2%, code-web 2%, wiki 0.4% |
-- **Decontamination.**
-  - Benchmarks covered: GSM8K, MATH, MMLU, HellaSwag, ARC, PIQA, WinoGrande, HumanEval and
-    MBPP, by 13-gram overlap. A paragraph is removed when at least 50% of its 13-grams match eval
-    text and there are at least 2 matches; 29.9k documents were removed.
+- **Decontamination** (`scripts/data/decontam.py`):
+  - Benchmarks covered: GSM8K, MATH, MMLU, HellaSwag, ARC, PIQA, WinoGrande, HumanEval and MBPP.
+  - **Rule:** a whole document is flagged when one of its paragraphs has at least 50% of its
+    13-grams in eval text, with at least 2 distinct matches. There is an exception for a matching
+    unit that is a single 13-gram, and boilerplate n-grams are filtered out.
+  - **Effect:** the loader skips every training window overlapping a flagged document. 29.9k
+    documents were flagged.
   - **BoolQ was not covered.**
-  - The decay source Dolmino contains FLAN-format QA data. BoolQ rose from 0.686 to 0.746
-    within 331 steps of the decay start, so BoolQ, and possibly ARC, results should be treated
-    as potentially contaminated.
+  - The decay source Dolmino contains FLAN-format QA data, so BoolQ, and possibly ARC, results
+    should be treated as potentially contaminated.
   - Validation shards are file-disjoint from training, but near-duplicates across files were not
     removed.
 - **Loader:** a deterministic mixture loader with a Feistel shuffle, per-source block quotas and
@@ -210,9 +218,13 @@ the LR optima and the schedule shape were used.
 - **Validation:** 17 held-out sources every 500 steps, about 5 s per pass.
   - The sources include 3 long-document sets (Longmino 32k/128k/256k, cut into 4k windows) and
     2 sources that enter training only in the decay.
-  - The pass reads 2 micro-batches per data rank, so the token count per source grows with
-    world size: about 0.52M tokens per source at 32 GPUs and 1.18M at 72.
-  - `val/bpb` is pooled (total nats / total bytes).
+  - Each pass reads 2 micro-batches per data rank of Feistel-shuffled 4k windows, so the token
+    count per source grows with world size: about 0.52M tokens at 32 GPUs, 1.18M at 72.
+  - `val/bpb` is pooled (total nats / total bytes), and EOS-target nats count in the numerator.
+- **Not yet published:** the validation manifest `val.json`, the exclusion list
+  `exclude-v1.json` and the per-source file lists with dataset revisions (`files.json`). The
+  training manifest is in each state checkpoint's `run/` folder. Until all of these are released,
+  the data is not fully reproducible from this report.
 
 ## 5. Systems
 
@@ -220,7 +232,9 @@ the LR optima and the schedule shape were used.
 
 - Expert all-to-all dominated MoE time at expert width 448.
 - **Step-level FSDP** (`ohara/distributed/zero.py`) keeps sharded fp32 masters.
-- It all-gathers bf16 weights once per step and keeps them unsharded across micro-batches.
+- It all-gathers parameters once per step and keeps them unsharded across micro-batches.
+  Attention and expert weights are gathered in bf16 and the remaining parameters in fp32. The
+  row-sharded embedding and n-gram tables stay sharded.
 - It reduce-scatters gradients per bucket and prefetches the next step's gather.
 - Every layer then compiles to a single graph.
 
@@ -236,15 +250,15 @@ the LR optima and the schedule shape were used.
   8 x 3.3 ms).
 
 **Throughput.** MFU is against 2.5 PFLOPS dense bf16 per GPU. "MFU" uses the 8.11 GFLOP/token
-estimator; "6N" uses 7.50 GFLOP/token. Production rows are steady-state step rates (window
-averages are a few % lower).
+estimator; with causal-halved F/G attention it would be about 21.4% instead of 22.0% at 72 GPUs.
+"6N" uses 7.50 GFLOP/token. Production rows are median step rates from `metrics.jsonl`.
 
 | Setup | tok/s/GPU | MFU / 6N |
 |---|---|---|
 | 8 GPUs, development: step FSDP + CUDA graphs + fused norm/RoPE, batch 2.36M, early steps, sample data | 75.6-77.0k | ~24.8% / ~22.9% |
-| 36 GPUs (production, FP8 head) | 72k | 23.4% / 21.7% |
-| 72 GPUs (production, FP8 head) | 67.8k | 22.0% / 20.3% |
-| 72 GPUs (decay, bf16 head) | 65k | 21.1% / 19.5% |
+| 36 GPUs (production, FP8 head) | 72.3k | 23.4% / 21.7% |
+| 72 GPUs (production, FP8 head) | 67.7k | 22.0% / 20.3% |
+| 72 GPUs (decay, bf16 head) | 65.1k | 21.1% / 19.5% |
 
 At 72 GPUs that is 4.9M tokens/s, or 300B tokens in about 17 h of pure training.
 
@@ -271,8 +285,8 @@ FSDP alone did not improve MFU (12.4% -> 11.8%). The gain came from the sequence
   | Milestone | Content |
   |---|---|
   | 10-60%, 80%, 90% | bf16 weights |
-  | 70% (`pre_decay`) | full state |
-  | 100% | full state |
+  | 70% (`pre_decay`) | full state, 216 GB |
+  | 100% | full state, 216 GB |
 
 **Hub sync** (`scripts/launch/hf_pusher.py`):
 
@@ -281,17 +295,15 @@ FSDP alone did not improve MFU (12.4% -> 11.8%). The gain came from the sequence
 - History is squashed and LFS purged, so the space is really freed.
 - A `COMPLETE.json` marker is written last, so a partial upload is never trusted.
 - `hf_fetch_checkpoint.py` restores a checkpoint on any cluster.
-- **Run history:** the code changed during the run. In-training validation was added at step
-  242, benchmarks at about 2,564, non-blocking I/O at 15,531, and prefetch 512 at 17,628. The
-  six code snapshots are listed in section 9.
 
 ## 6. Results
 
-**Validation.** Pooled bpb over 17 sources; z-loss is excluded.
+**Validation.** Pooled bpb over 17 sources; z-loss is excluded. Steps 3,616-4,000 were trained
+twice after a hang (section 8). The step-4,000 row uses the surviving trajectory.
 
 | Step | Tokens | Val loss | Pooled bpb |
 |---|---|---|---|
-| 4,000 | 28B | 1.983 | 0.694 |
+| 4,000 | 28B | 1.981 | 0.693 |
 | 10,000 | 71B | 1.897 | 0.664 |
 | 16,000 | 113B | 1.874 | 0.656 |
 | 23,000 | 163B | 1.858 | 0.650 |
@@ -299,43 +311,55 @@ FSDP alone did not improve MFU (12.4% -> 11.8%). The gain came from the sequence
 | 35,000 | 248B | 1.724 | 0.603 |
 | 42,000 (last validation; final step 42,385 not validated) | 297B | **1.669** | **0.584** |
 
-**Per-source bpb, with Qwen3 base models on the same validation set.**
+**Per-source bpb, with Qwen3 base models on the same sources but different token samples.**
+This is not a paired comparison:
 
-- These sources are in-distribution for Ohara and not for Qwen3, so the comparison favours Ohara.
-- Qwen3-8B's very low books bpb (0.059) suggests those books are in its training data.
+| | Ohara | Qwen3 |
+|---|---|---|
+| Evaluator | In-training validator | Offline evaluator (`scripts/eval/evaluate.py`) |
+| Tokens | About 1.18M Feistel-shuffled 4k windows across all of a source's validation files | The first 1M contiguous tokens of one file per source |
+| Scoring | EOS-target nats counted | Zero-byte targets dropped |
+
+Consequences:
+
+- The long-document and books rows rest on a few documents for Qwen3, and are not comparable
+  across columns.
+- The per-source macro is shown for orientation only.
+- A paired comparison needs both models scored by one evaluator on identical windows
+  (section 10).
 
 | Source | Ohara 29,500 | **Ohara 42,000** | Qwen3-1.7B | Qwen3-4B | Qwen3-8B |
 |---|---|---|---|---|---|
 | dclm | 0.824 | **0.771** | 0.875 | 0.829 | 0.795 |
 | fineweb_edu | 0.695 | **0.641** | 0.744 | 0.699 | 0.664 |
 | wiki | 0.689 | **0.624** | 0.760 | 0.709 | 0.669 |
-| stackexchange | 0.886 | **0.812** | 0.910 | 0.841 | 0.793 |
+| stackexchange | 0.885 | **0.812** | 0.910 | 0.841 | 0.792 |
 | pes2o | 0.680 | **0.632** | 0.680 | 0.640 | 0.615 |
-| pdfs | 0.637 | **0.589** | 0.652 | 0.619 | 0.596 |
+| pdfs | 0.637 | **0.589** | 0.652 | 0.618 | 0.596 |
 | arxiv | 0.513 | **0.473** | 0.293 | 0.269 | 0.254 |
-| books | 0.880 | **0.787** | 0.449 | 0.170 | 0.059 |
-| stack_edu | 0.212 | **0.186** | 0.179 | 0.165 | 0.159 |
+| books (few documents for Qwen3) | 0.880 | **0.787** | 0.449 | 0.170 | 0.059 |
+| stack_edu | 0.212 | **0.186** | 0.179 | 0.165 | 0.158 |
 | code_web | 0.783 | **0.728** | 0.848 | 0.800 | 0.766 |
 | finemath | 0.592 | **0.512** | 0.602 | 0.536 | 0.491 |
 | finemath_4plus | 0.563 | **0.470** | 0.521 | 0.460 | 0.414 |
-| megamath_web_pro | 0.328 | **0.272** | 0.351 | 0.319 | 0.298 |
+| megamath_web_pro | 0.327 | **0.272** | 0.351 | 0.319 | 0.298 |
 | dolmino | 0.623 | **0.489** | 0.567 | 0.530 | 0.503 |
-| longmino_32k | 0.693 | **0.648** | 0.631 | 0.599 | 0.577 |
-| longmino_128k | 0.600 | **0.557** | 0.655 | 0.618 | 0.594 |
-| longmino_256k | 0.630 | **0.580** | 0.748 | 0.687 | 0.652 |
-| **Macro (mean of sources)** | 0.637 | **0.575** | 0.616 | 0.558 | 0.523 |
+| longmino_32k (few documents for Qwen3) | 0.693 | **0.648** | 0.631 | 0.599 | 0.577 |
+| longmino_128k (few documents for Qwen3) | 0.600 | **0.557** | 0.655 | 0.617 | 0.594 |
+| longmino_256k (few documents for Qwen3) | 0.630 | **0.580** | 0.748 | 0.687 | 0.652 |
+| Macro (mean of sources; orientation only) | 0.637 | **0.575** | 0.616 | 0.558 | 0.523 |
 | Pooled | 0.645 | **0.584** | | | |
 
-**Benchmarks.** These are in-training numbers on fixed 1000-example random subsets per task.
-Our harness ports lm-eval's prompts but draws few-shot examples per item from a seed, not with
-lm-eval's sampler.
+**Benchmarks.** These are in-training numbers on fixed 1000-example random subsets per task
+(`bench.seed=1234`). Our harness ports lm-eval's prompts but draws few-shot examples per item from
+a seed, not with lm-eval's sampler.
 
-- **Standard error:** about 1.0-1.6 points per task, so a 95% interval is about ±3 points.
 - **Shot counts:** HellaSwag 0-shot, ARC-E/C 10-shot, PIQA 10-shot, WinoGrande 0-shot, BoolQ
-  10-shot, MMLU-cloze 0-shot (OLMES-style cloze).
+  10-shot, MMLU-cloze 0-shot (OLMES-style cloze [6]).
 - **Qwen3 numbers:** lm-eval on the full datasets, run separately (`runs/qwen3_base`).
-- **Implication:** the two columns are not a paired comparison. Differences under about 3 points
-  are not resolved.
+- **Resolution rule:** a difference counts as resolved only when it exceeds about two combined
+  standard errors (Ohara's 1000-example SE plus Qwen3's full-set SE). That is roughly 3-4 points
+  depending on the task.
 
 | Task | Ohara pre-decay (29,669) | **Ohara final (42,385)** | Qwen3-1.7B | Qwen3-4B | Qwen3-8B |
 |---|---|---|---|---|---|
@@ -347,19 +371,22 @@ lm-eval's sampler.
 | BoolQ (acc; not decontaminated) | 0.686 | **0.714** | 0.825 | 0.864 | 0.882 |
 | MMLU-cloze (acc_norm) | 0.413 | **0.473** | not run | not run | not run |
 | 7-task average (acc_norm where defined, else acc) | 0.638 | **0.695** | | | |
+| 6-task average without BoolQ | 0.634 | **0.691** | | | |
 
-**Comparison with Qwen3.**
+**Comparison with Qwen3**, differences in points with the resolution rule above:
 
-- **vs Qwen3-1.7B:** Ohara is clearly ahead on HellaSwag (+11.7) and PIQA (+4.5). It is within
-  noise on ARC-E (+1.5), WinoGrande (+2.5) and ARC-C (+3.8, about 1.8 SE). It is well behind on
-  BoolQ (-11.1).
-- **vs Qwen3-8B:** Ohara matches on HellaSwag and trails on every other task.
-- **vs Qwen3-4B:** Ohara matches on PIQA and trails on ARC-E/C, WinoGrande and BoolQ.
-- **Context for the comparison:**
-  - Ohara saw 0.3T tokens, Qwen3 about 36T (multilingual, 119 languages).
-  - Ohara holds 23.85B total parameters, 14x Qwen3-1.7B and 3x Qwen3-8B. HellaSwag and PIQA are
-    known to benefit from memorisation capacity.
-  - Math and code (GSM8K, HumanEval) were not evaluated.
+| vs | Resolved, higher | Unresolved | Resolved, lower |
+|---|---|---|---|
+| Qwen3-1.7B | HellaSwag +11.7, PIQA +4.5 | ARC-C +3.8 (1.8 combined SE), WinoGrande +2.5, ARC-E +1.5 | BoolQ -11.1 |
+| Qwen3-4B | HellaSwag +4.4 | PIQA +1.1, ARC-E -2.7 (2.0 combined SE) | ARC-C -6.2, WinoGrande -4.2 (2.1 combined SE), BoolQ -15.0 |
+| Qwen3-8B | | HellaSwag -0.5, PIQA -1.1 | ARC-E -4.6, ARC-C -9.8, WinoGrande -5.1, BoolQ -16.8 |
+
+Context for these comparisons:
+
+- Ohara saw 0.3T tokens, Qwen3 about 36T (multilingual, 119 languages [3]).
+- Ohara holds 23.85B total parameters, 14x Qwen3-1.7B and 3x Qwen3-8B. Per-token compute is the
+  smaller comparison, total capacity the larger.
+- Math and code (GSM8K, HumanEval) were not evaluated.
 
 **Compute.** Estimated forward/backward model FLOPs for the 300.0B retained training tokens:
 
@@ -380,7 +407,7 @@ Production observations, not controlled ablations.
 - **Recipe:** absolute LRs from the ladder were used instead of sqrt(batch) scaling. The scaled
   LR (x4.2 at the 8M batch) made the 36-GPU loss climb in a pre-launch run.
 - **Decay phase:** over the last 90B tokens, pooled validation bpb fell 0.061 and the 7-task
-  average rose 5.6 points. That change combines four things:
+  average rose 5.6 points (6-task without BoolQ: 5.7). That change combines four things:
   - LR decay;
   - a data-mix change toward higher-quality and decay-only sources;
   - the FP8 -> bf16 head switch;
@@ -388,40 +415,46 @@ Production observations, not controlled ablations.
 - **No control was run** (a stable-mix decay branch).
 - **Part of the bpb drop is domain shift:** decay-only validation sources fell the most (dolmino
   0.623 -> 0.489, finemath_4plus 0.563 -> 0.470).
-- **Benchmarks moved before most of the decay:** they jumped by step 30,000, when the LR
-  multiplier was still 0.84, which points at the data mix.
+- **The early benchmark jump is mostly BoolQ.** In the first 331 decay steps the 7-task average
+  rose 2.6 points; BoolQ alone (+6.0) contributed 0.9 of them. Without BoolQ the average went
+  0.634 -> 0.651 by step 30,000 and 0.691 at the end, so less than a third of the gain came early.
+  The BoolQ jump is consistent with Dolmino's FLAN-format data, but this is not established.
 
 ## 8. Production lessons
 
 The full incident log (I1-I43) is in `docs/pretrain/INCIDENTS.md` on the `research` branch.
 
 1. **A hang watchdog must tolerate NFS.** One failed read of a heartbeat file mid-replace killed
-   a healthy 36-GPU run. Fix: three consecutive stale polls.
+   a healthy 36-GPU run. Fix: three consecutive stale polls. A separate hang at the first
+   in-training benchmark pass (step 4,000) cost a 384-step replay. It did not recur after
+   restart.
 2. **Size Slurm memory per GPU.** With the cluster's `DefMemPerGPU`, `--mem=860G` still reserved
    the whole node at placement, so a 16 GB side job blocked the 9-node relaunch. Fix:
    `--mem-per-gpu`.
 3. **Rank-0 host I/O stalls the whole job.** W&B `run.log` and NFS appends on rank 0 now run on
    background threads.
-4. **Prefetch deep enough to ride out NFS latency.** Uploading a 202 GB checkpoint from the same
+4. **Prefetch deep enough to ride out NFS latency.** Uploading a 216 GB checkpoint from the same
    NFS stalled training 2-3 min per hour. A shallow 8-micro-batch prefetch drained on whichever
    rank hit a latency spike. After raising it to 512 micro-batches (about 100 MB/rank), the
    multi-window stalls did not recur.
-5. **Logged training loss across a precision switch.**
-   - Training loss logged with FP8 logits was about 0.25 nats above the bf16-logit loss
-     measured right after the head switched at the decay start.
-   - Validation loss moved 0.040 nats (0.014 bpb) between steps 29,500 and 30,000.
-   - The switch coincided with the LR and data changes, and training loss includes z-loss while
-     validation does not. So the 0.25 is attributed to FP8 logit error only tentatively.
-   - The FP8 head's effect on model quality was not isolated; a small-scale gate had measured
-     +1.1% loss for full-run FP8.
-   - Compare runs on `val/*`.
+5. **A training-loss cliff at a schedule boundary is mostly the data mix.**
+   - At the decay start the logged training loss fell about 0.26 nats: from 2.083 (mean over steps
+     29,400-29,660, FP8 head, stable mix) to 1.820 (29,670-29,700, bf16 head, decay mix). The LR
+     multiplier was still at least 0.97.
+   - Weighting the same model's per-source validation losses (step 29,500, bf16) by the two
+     manifests predicts 2.026 for the stable mix and 1.843 for the decay mix. The mix change alone
+     therefore accounts for about 0.18 nats.
+   - At most about 0.08 nats is left for FP8 logit error, z-loss and train/val differences
+     together. The stable-phase train-vs-validation gap was about 0.06.
+   - The FP8 head's effect on quality was not isolated; a small-scale gate measured +1.1% loss for
+     full-run FP8. Compare runs on `val/*`.
 6. **Full-checkpoint exports need RAM.**
-   - Exporting bf16 weights from a full checkpoint loads the 11.2 GB fp32 n-gram tensors, and
-     the DCP load reads each tensor twice.
+   - Exporting bf16 weights from a full checkpoint loads the 11.2 GB fp32 n-gram tensors, and the
+     DCP load reads each tensor twice.
    - That OOM-killed the 16 GB uploader.
-   - Fix: state uploads now go first, and exports of full checkpoints are deferred until nodes
-     are free.
-   - Very large tensors are exported in fp32, so the Hub repo is not purely bf16.
+   - Fix: state uploads now go first, and exports of full checkpoints are deferred to a 200 GB job
+     after training.
+   - Tensors over 4 GB are exported in fp32.
 7. **Two config bugs shipped silently** and were caught after the fact:
    - `--set x=false` parsed as truthy; now fixed.
    - The model's `eos_token_id` was left at 50256 (the GPT-2/GPT-Neo end-of-text token from the
@@ -434,7 +467,7 @@ The full incident log (I1-I43) is in `docs/pretrain/INCIDENTS.md` on the `resear
 
 ## 9. Reproducing
 
-The run used six code snapshots as features were added (`runs/stage1/code-*`):
+**Code.** Six code snapshots trained the model (`runs/stage1/code-*`):
 
 | Snapshot | Used from |
 |---|---|
@@ -445,14 +478,29 @@ The run used six code snapshots as features were added (`runs/stage1/code-*`):
 | `code-20261104T195027` | step 2,564 |
 | `code-20261105T015710` | step 15,531 |
 
-Master contains the final state of that code. Each snapshot's exact launch command is in
-`runs/stage1/launch_command*.sh` and in the state repo (`checkpoints/*/run/`).
+Notes on the snapshots:
 
-The current equivalent:
+- **Unused:** a seventh directory, `code-20261104T160109`, is a pre-launch snapshot that never
+  trained.
+- **Metadata:** the last four snapshots carry a copied `SNAPSHOT.json` (`tree_sha1`
+  f0548392d51b), so their metadata does not identify their patches. Those are in the state repo's
+  code tarballs.
+- **Master:** master matches the final snapshot byte for byte on the core model, data,
+  validation, benchmark, trainer, FSDP, kernel, optimizer, supervisor and entry-point files.
+
+**Environment.** The cluster jobs do not use the repo's `uv` environment (torch 2.10). They use
+the pretraining environment `$PRETRAIN_VENV`:
+
+- built from `scripts/cluster/requirements-pretrain.txt` (torch 2.15.0, quack, FA4);
+- activated by `scripts/cluster/env_pretrain.sh`;
+- invoked by `scripts/cluster/run_pretrain_resilient.sbatch` through `$PRETRAIN_VENV/bin/torchrun`.
+
+Build that environment on the target cluster first.
+
+**Command.** Set `RUN` (run directory), `CODE` (a checkout of this repo) and `DATA` (the directory
+holding `stage1.json` and `val.json` from `scripts/data`). Then:
 
 ```bash
-uv sync
-# data: scripts/data (sources, download+tokenize, manifests with the decay phase + decontam list)
 uv run python scripts/cluster/supervise.py --run-dir $RUN --workdir $CODE --name stage1 \
   --pool 'worker-[0-17]' --nodes 18 --min-nodes 8 --max-micro-batch 12 --batch-tokens 7077888 \
   --time 48:00:00 --upsize-after 1800 \
@@ -473,42 +521,61 @@ uv run python scripts/cluster/supervise.py --run-dir $RUN --workdir $CODE --name
      --set logging.log_every=10 --set logging.run_name=stage1-d28 --set logging.wandb_project=ohara-pretrain \
      --set model.overrides.z_loss=1e-4 --set runtime.precision=fp8_head \
      --set data.prefetch=512 --set bench.enabled=True --set bench.every=2000 \
-     --set model.overrides.eos_token_id=151643   # stage-1 used 50256; see 8.7
+     --set model.overrides.eos_token_id=151643   # stage 1 used 50256; see 8.7
 # resume anywhere from the Hub
 uv run python scripts/launch/hf_fetch_checkpoint.py --repo joey00072/ohara-d28-a1b-stage1-state \
   --run-dir $RUN --step latest   # or pre_decay
 ```
 
+Exact per-snapshot launch commands are in `runs/stage1/launch_command*.sh` and in the state
+repo's `checkpoints/*/run/`.
+
 ## 10. Limitations and next steps
 
 - **Context:** stage 1 trained at 4k only.
-  - Long-context claims are design intent; nothing above was measured beyond 4k, except
-    validation bpb on 4k windows of long documents.
+  - Long-context claims are design intent; nothing was measured beyond 4k, except validation bpb
+    on 4k windows of long documents.
   - Stage 2 is built but not run. It extends to 32k -> 128k -> 256k with:
-    - YaRN on the F/G/P layers (S layers never see distances over 128);
+    - YaRN [8] on the F/G/P layers (S layers never see distances over 128);
     - context parallelism;
     - a long-context mix;
     - RULER/NIAH gates.
 - **Evaluation:**
-  - Run the final checkpoint through the same offline lm-eval harness and full datasets used for
-    Qwen3, adding MMLU 5-shot, MMLU-Pro, GSM8K, TriviaQA, NQ and code.
-  - Score Qwen3 on MMLU-cloze.
-  - Validate the final step.
+  - Score the final checkpoint and Qwen3 with one harness on identical examples: full datasets,
+    lm-eval sampling, the same validation windows and masks.
+  - Add MMLU 5-shot, MMLU-Pro, GSM8K, TriviaQA, NQ and code.
+  - Score Qwen3 on MMLU-cloze, and validate the final step.
 - **Contamination:** rerun decontamination with BoolQ, and check Dolmino's FLAN subset against
   ARC and BoolQ.
 - **Ablations:** none of the production choices were ablated at scale: the FP8 head, the 30%
   decay length, the decay mix, the forced local window, and `eos_token_id`.
-- **Data:** going past 308.6B tokens at these proportions means repeating sources, reweighting
-  or adding sources.
+- **Data release:** publish `val.json`, `exclude-v1.json` and the dataset revisions
+  (`files.json`).
+- **Data supply:** going past 308.6B tokens at these proportions means repeating sources,
+  reweighting or adding sources.
 
 ## References
 
-Named by title; versions as used during development.
+Identifiers as recorded in the project's research notes (`research` branch, `docs/pretrain/`):
 
-| Topic | Works |
-|---|---|
-| Attention | HySparse / HySparse2 (hybrid sparse attention with KV reuse); DeepSeek-V4.1 (causal encoder-decoder / CED) |
-| Model components | Qwen3 and Qwen3.8 technical reports (gated attention, GatedNorm, optimizer layout); mHC (multi-stream hyper-connections); Engram-style hashed n-gram memory |
-| Optimizer | Muon; Moonlight (Muon scaling); Polar Express (orthogonalization) |
-| Data | OLMo 3 / Dolma 3 / Dolmino (arXiv 2512.13961); DCLM; FineWeb-Edu; FineMath; MegaMath |
-| Evaluation and context | Marin (CORE evaluation suite); OLMES (cloze MMLU); ProLong (arXiv 2410.02660) |
+1. HySparse2 (hybrid sparse attention with KV reuse). arXiv 2609.26368.
+2. Qwen3.8-Next architecture report (gated attention, GatedNorm, optimizer layout, Gated DeltaNet
+   hybrid). arXiv 2608.30320.
+3. Qwen3 Technical Report. arXiv 2505.09388.
+4. Moonlight: "Muon is Scalable for LLM Training". arXiv 2502.16982.
+5. Polar Express (Amsel et al.). arXiv 2505.16932.
+6. OLMES (cloze-formulation evaluation). arXiv 2406.08446.
+7. OLMo 3 / Dolma 3 / Dolmino. arXiv 2512.13961.
+8. YaRN. arXiv 2309.00071.
+9. ProLong (long-context data recipe). arXiv 2410.02660.
+10. DeepSeek-V3. arXiv 2412.19437.
+
+**No identifiers recorded:**
+
+- **DeepSeek-V4.1:** the causal encoder-decoder (CED).
+- **mHC:** manifold-constrained hyper-connections.
+- **Engram:** hashed n-gram memory.
+- **Muon:** the original optimizer write-up.
+- **Marin CORE:** the evaluation suite.
+
+These are cited by name only and should be resolved before external publication.

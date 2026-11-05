@@ -244,7 +244,7 @@ tags: [ohara, hybrid, moe, pretraining-checkpoint]
 
 Stage-1 pretraining checkpoint (4k context) of the ohara hybrid causal encoder-decoder:
 d28 `final_v2` (SWA + KV-bridged global + token-sparse attention, mHC residual, n-gram memory,
-256-expert MoE top-8 + shared expert), ~1.02B active / 23.4B total parameters, Qwen3 tokenizer.
+256-expert MoE top-8 + shared expert), 0.98B active backbone matrix parameters (1.25B incl. the LM head) / 23.85B total parameters, Qwen3 tokenizer.
 Base model, not instruction tuned. `main` is the newest checkpoint; the newest {keep} are also
 branches `step-NNNNNN` (older ones are deleted to save space); `pre_decay` and `final` are tags
 and are kept.
