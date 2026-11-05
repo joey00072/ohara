@@ -21,15 +21,20 @@ class Config:
     conv_size: int = 4
     branches: int = 4
     residual_rank: int = 16
+    residual: str = "gated"  # gated (multi-branch read/write) or plain (pre-norm, one branch)
     num_experts: int = 8
     top_k: int = 2
     expert_dim: int = 64
+    # Routed gate/up storage: "split" (w_gate, w_up) or "w13" (one interleaved parameter, no
+    # per-step gate/up cache or gradient split; see GroupedMoE).
+    expert_layout: str = "split"
+    dense_layers: int = 0  # Leading layers with a dense SwiGLU of the same active width.
     index_heads: int = 4
     index_dim: int = 32
     block_size: int = 4
     token_budget: int = 32
     query_chunk_size: int = 32
-    ngram_layer: int = 2  # One-based, as in the released config.
+    ngram_layer: int = 2  # One-based, as in the released config; 0 disables the n-gram tables.
     ngram_vocab: int = 257
     ngram_heads: int = 2  # Heads per n-gram order (bigrams and trigrams).
     ngram_dim: int = 128
@@ -38,6 +43,8 @@ class Config:
     rms_eps: float = 1e-6
     init_std: float = 0.02
     router_aux_coef: float = 0.001
+    # Route with a bias solved from per-step logit quantiles instead of the aux loss.
+    quantile_balancing: bool = False
     index_aux_coef: float = 1.0
     backend: str = "auto"  # auto, torch, cuda; cuda requires FLA and Triton.
     activation_checkpointing: bool = False
@@ -57,20 +64,28 @@ class Config:
                 raise ValueError(f"{name} must be positive")
         if self.num_heads % self.num_kv_heads or self.linear_value_heads % self.linear_key_heads:
             raise ValueError("query/value head counts must be divisible by their key head counts")
-        if self.rotary_dim < 2 or self.rotary_dim % 2 or self.rotary_dim > min(self.head_dim, self.index_dim):
-            raise ValueError("rotary_dim must be positive, even, and fit both attention and index heads")
+        if self.rotary_dim < 0 or self.rotary_dim % 2 or self.rotary_dim > min(self.head_dim, self.index_dim):
+            raise ValueError("rotary_dim must be even (0 for no RoPE) and fit both attention and index heads")
         if self.top_k > self.num_experts:
             raise ValueError("top_k exceeds num_experts")
+        if self.quantile_balancing and self.top_k == self.num_experts:
+            raise ValueError("quantile balancing needs top_k < num_experts")
         if self.token_budget % self.block_size:
             raise ValueError("token_budget must be divisible by block_size")
-        if not 1 <= self.ngram_layer <= self.num_layers:
-            raise ValueError("ngram_layer must identify an existing layer (one-based)")
+        if not 0 <= self.ngram_layer <= self.num_layers:
+            raise ValueError("ngram_layer must identify an existing layer (one-based) or be 0")
+        if self.residual not in {"gated", "plain"} or (self.residual == "plain" and self.branches != 1):
+            raise ValueError("residual must be gated, or plain with a single branch")
+        if not 0 <= self.dense_layers <= self.num_layers:
+            raise ValueError("dense_layers must be between 0 and num_layers")
         if self.ngram_dim % (2 * self.ngram_heads):
             raise ValueError("ngram_dim must be divisible by twice ngram_heads")
         if not 0 <= self.eos_token_id < self.vocab_size:
             raise ValueError("eos_token_id must be in the vocabulary")
         if self.backend not in {"auto", "torch", "cuda"}:
             raise ValueError("backend must be auto, torch, or cuda")
+        if self.expert_layout not in {"split", "w13"}:
+            raise ValueError("expert_layout must be split or w13")
         if self.rms_eps <= 0 or self.rope_theta <= 0 or self.init_std <= 0:
             raise ValueError("normalization, RoPE, and initialization constants must be positive")
         if self.router_aux_coef < 0 or self.index_aux_coef < 0:

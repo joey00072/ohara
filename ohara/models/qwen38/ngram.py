@@ -10,7 +10,6 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from .context_parallel import causal_conv
 from .ops import RMSNorm
 
 
@@ -35,6 +34,17 @@ def prime_sizes(start, count):
             sizes.append(candidate)
         candidate += 1
     return sizes
+
+
+def causal_depthwise(conv, x, context=None):
+    """``context_parallel.causal_conv`` as a sum of shifted products: compiles into one
+    elementwise kernel each way instead of cuDNN's slow dilated depthwise backward."""
+    dilation, size = conv.dilation[0], conv.kernel_size[0]
+    width = dilation * (size - 1)
+    content = context.halo(x, width) if context is not None else F.pad(x, (0, 0, width, 0))
+    length, weight = x.size(1), conv.weight[:, 0].float()
+    taps = (content[:, k * dilation:k * dilation + length].float() * weight[:, k] for k in range(size))
+    return sum(taps).to(x.dtype)
 
 
 class NGram(nn.Module):
@@ -89,5 +99,5 @@ class NGram(nn.Module):
         score = score.sign() * score.abs().clamp_min(1e-6).sqrt()
         value = self.value(embeddings).unsqueeze(-2) * score.sigmoid().to(residual.dtype)
         conv_input = self.conv_norm(value).flatten(-2)
-        local = F.silu(causal_conv(self.conv, conv_input, context)).reshape_as(value)
-        return residual + value + local
+        local = F.silu(causal_depthwise(self.conv, conv_input, context)).reshape_as(value)
+        return (residual.float() + value + local).to(residual.dtype)

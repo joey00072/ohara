@@ -1,0 +1,506 @@
+absl-py==2.5.1
+    # via rouge-score
+aiohappyeyeballs==2.7.1
+    # via aiohttp
+aiohttp==3.14.5
+    # via fsspec
+aiosignal==1.4.0
+    # via aiohttp
+annotated-doc==0.0.5
+    # via typer
+annotated-types==0.8.0
+    # via pydantic
+anyio==4.16.0
+    # via
+    #   cwevals
+    #   httpx
+    #   httpx2
+    #   starlette
+    #   watchfiles
+apache-tvm-ffi==0.1.15.post2
+    # via
+    #   flash-attn-4
+    #   quack-kernels
+attrs==26.1.0
+    # via aiohttp
+brotli==1.2.1
+    # via trackio
+certifi==2026.10.23
+    # via
+    #   httpcore
+    #   httpx
+    #   requests
+chardet==6.0.0.post1
+    # via mbstrdecoder
+charset-normalizer==3.5.2
+    # via requests
+click==8.5.0
+    # via
+    #   huggingface-hub
+    #   nltk
+    #   uvicorn
+    #   wandb
+cloudpickle==3.1.2
+    # via joblib
+colorama==0.4.6
+    # via sacrebleu
+cuda-bindings==13.4.4
+    # via
+    #   nvidia-cutlass-dsl-libs-base
+    #   nvidia-cutlass-dsl-libs-core
+    #   nvidia-cutlass-dsl-libs-cu12
+    #   nvidia-cutlass-dsl-libs-cu13
+    #   torch
+cuda-pathfinder==1.8.5
+    # via cuda-bindings
+cuda-toolkit==13.2.2
+    # via torch
+cwevals==0.0.1b1
+    # via wandb
+dataproperty==1.1.1
+    # via
+    #   pytablewriter
+    #   tabledata
+datasets==5.1.0
+    # via
+    #   -r requirements-pretrain.in
+    #   evaluate
+    #   lm-eval
+defusedxml==0.7.1
+    # via nltk
+dill==0.4.1
+    # via
+    #   datasets
+    #   evaluate
+    #   lm-eval
+    #   multiprocess
+distro==1.9.0
+    # via cwevals
+einops==0.8.2
+    # via
+    #   -r requirements-pretrain.in
+    #   fla-core
+    #   flash-attn-4
+    #   quack-kernels
+evaluate==0.4.6
+    # via lm-eval
+filelock==4.2.7
+    # via
+    #   datasets
+    #   huggingface-hub
+    #   torch
+fla-core==0.6.0
+    # via flash-linear-attention
+flash-attn-4==4.0.0b37
+    # via -r requirements-pretrain.in
+flash-linear-attention==0.6.0
+    # via -r requirements-pretrain.in
+frozenlist==1.8.0
+    # via
+    #   aiohttp
+    #   aiosignal
+fsspec==2026.7.0
+    # via
+    #   datasets
+    #   evaluate
+    #   huggingface-hub
+    #   torch
+googleapis-common-protos==1.76.0
+    # via opentelemetry-exporter-otlp-proto-http
+h11==0.16.0
+    # via
+    #   httpcore
+    #   httpcore2
+    #   uvicorn
+hf-xet==1.8.0
+    # via huggingface-hub
+httpcore==1.0.9
+    # via httpx
+httpcore2==2.16.0
+    # via httpx2
+httptools==0.9.0
+    # via uvicorn
+httpx==0.28.1
+    # via cwevals
+httpx2==2.16.0
+    # via
+    #   huggingface-hub
+    #   trackio
+huggingface-hub==2.4.0
+    # via
+    #   -r requirements-pretrain.in
+    #   datasets
+    #   evaluate
+    #   tokenizers
+    #   trackio
+    #   transformers
+idna==3.20
+    # via
+    #   anyio
+    #   httpx
+    #   httpx2
+    #   requests
+    #   yarl
+iniconfig==2.3.1
+    # via pytest
+jinja2==3.1.6
+    # via
+    #   lm-eval
+    #   torch
+joblib==1.6.0
+    # via
+    #   nltk
+    #   scikit-learn
+liger-kernel==0.8.5
+    # via -r requirements-pretrain.in
+lm-eval==0.4.13
+    # via -r requirements-pretrain.in
+lxml==6.1.3
+    # via sacrebleu
+markdown-it-py==4.2.0
+    # via rich
+markupsafe==3.0.4
+    # via jinja2
+mbstrdecoder==1.1.5
+    # via
+    #   dataproperty
+    #   pytablewriter
+    #   typepy
+mdurl==0.1.2
+    # via markdown-it-py
+more-itertools==11.2.1
+    # via lm-eval
+mpmath==1.3.0
+    # via sympy
+multidict==7.2.1
+    # via
+    #   aiohttp
+    #   yarl
+multiprocess==0.70.19
+    # via
+    #   datasets
+    #   evaluate
+narwhals==2.28.0
+    # via scikit-learn
+networkx==3.7
+    # via torch
+nltk==3.10.4
+    # via rouge-score
+numpy==2.5.4
+    # via
+    #   -r requirements-pretrain.in
+    #   datasets
+    #   evaluate
+    #   lm-eval
+    #   pandas
+    #   rouge-score
+    #   sacrebleu
+    #   scikit-learn
+    #   scipy
+    #   trackio
+    #   transformers
+nvidia-cublas==13.4.1.3
+    # via
+    #   cuda-toolkit
+    #   nvidia-cudnn-cu13
+    #   nvidia-cusolver
+nvidia-cuda-cccl==13.3.4.3.1
+    # via nvidia-nvshmem-cu13
+nvidia-cuda-cupti==13.2.86
+    # via cuda-toolkit
+nvidia-cuda-nvrtc==13.2.86
+    # via
+    #   cuda-toolkit
+    #   nvidia-cublas
+nvidia-cuda-runtime==13.2.86
+    # via cuda-toolkit
+nvidia-cudnn-cu13==9.26.0.51
+    # via torch
+nvidia-cufft==12.2.0.57
+    # via cuda-toolkit
+nvidia-cufile==1.17.1.22
+    # via cuda-toolkit
+nvidia-cusolver==12.2.0.11
+    # via cuda-toolkit
+nvidia-cusparse==12.7.10.12
+    # via
+    #   cuda-toolkit
+    #   nvidia-cusolver
+nvidia-cusparselt-cu13==0.8.1
+    # via torch
+nvidia-cutlass-dsl==4.8.1
+    # via
+    #   -r requirements-pretrain.in
+    #   flash-attn-4
+    #   quack-kernels
+nvidia-cutlass-dsl-libs-base==4.8.1
+    # via
+    #   nvidia-cutlass-dsl
+    #   nvidia-cutlass-dsl-libs-cu12
+    #   nvidia-cutlass-dsl-libs-cu13
+nvidia-cutlass-dsl-libs-core==4.8.1
+    # via nvidia-cutlass-dsl-libs-base
+nvidia-cutlass-dsl-libs-cu12==4.8.1
+    # via nvidia-cutlass-dsl
+nvidia-cutlass-dsl-libs-cu13==4.8.1
+    # via nvidia-cutlass-dsl
+nvidia-nccl-cu13==2.30.7
+    # via torch
+nvidia-nvjitlink==13.4.92
+    # via
+    #   cuda-toolkit
+    #   nvidia-cufft
+    #   nvidia-cusolver
+    #   nvidia-cusparse
+nvidia-nvshmem-cu13==3.7.2
+    # via torch
+nvidia-nvtx==13.2.86
+    # via cuda-toolkit
+opentelemetry-api==1.45.2
+    # via
+    #   opentelemetry-exporter-http-transport
+    #   opentelemetry-exporter-otlp-proto-http
+    #   opentelemetry-sdk
+    #   opentelemetry-semantic-conventions
+    #   wandb
+opentelemetry-exporter-http-transport==0.66b2
+    # via opentelemetry-exporter-otlp-proto-http
+opentelemetry-exporter-otlp-common==0.66b2
+    # via opentelemetry-exporter-otlp-proto-http
+opentelemetry-exporter-otlp-proto-common==1.45.2
+    # via opentelemetry-exporter-otlp-proto-http
+opentelemetry-exporter-otlp-proto-http==1.45.2
+    # via wandb
+opentelemetry-proto==1.45.2
+    # via
+    #   opentelemetry-exporter-otlp-proto-common
+    #   opentelemetry-exporter-otlp-proto-http
+opentelemetry-sdk==1.45.2
+    # via
+    #   opentelemetry-exporter-otlp-common
+    #   opentelemetry-exporter-otlp-proto-http
+    #   wandb
+opentelemetry-semantic-conventions==0.66b2
+    # via opentelemetry-sdk
+orjson==3.13.0
+    # via trackio
+packaging==26.3
+    # via
+    #   datasets
+    #   evaluate
+    #   huggingface-hub
+    #   pytest
+    #   transformers
+    #   typepy
+    #   wandb
+pandas==3.1.0
+    # via
+    #   datasets
+    #   evaluate
+pathvalidate==3.3.1
+    # via pytablewriter
+pillow==13.0.0
+    # via trackio
+platformdirs==4.14.3
+    # via wandb
+pluggy==1.7.0
+    # via pytest
+portalocker==4.4.2
+    # via sacrebleu
+propcache==0.5.4
+    # via
+    #   aiohttp
+    #   yarl
+protobuf==7.36.2
+    # via
+    #   googleapis-common-protos
+    #   nvidia-cutlass-dsl-libs-base
+    #   nvidia-cutlass-dsl-libs-core
+    #   nvidia-cutlass-dsl-libs-cu12
+    #   nvidia-cutlass-dsl-libs-cu13
+    #   opentelemetry-proto
+    #   wandb
+pyarrow==26.0.1
+    # via datasets
+pydantic==2.14.2
+    # via
+    #   cwevals
+    #   wandb
+pydantic-core==2.50.2
+    # via pydantic
+pygments==2.21.0
+    # via
+    #   pytest
+    #   rich
+pytablewriter==1.2.1
+    # via lm-eval
+pytest==9.2.0
+    # via -r requirements-pretrain.in
+python-dateutil==2.9.0.post0
+    # via
+    #   pandas
+    #   typepy
+python-dotenv==1.2.4
+    # via uvicorn
+python-multipart==0.0.33
+    # via trackio
+pytz==2026.6
+    # via typepy
+pyyaml==6.0.3
+    # via
+    #   -r requirements-pretrain.in
+    #   datasets
+    #   huggingface-hub
+    #   transformers
+    #   uvicorn
+    #   wandb
+quack-kernels==0.6.5
+    # via
+    #   -r requirements-pretrain.in
+    #   flash-attn-4
+regex==2026.9.29
+    # via
+    #   nltk
+    #   sacrebleu
+    #   transformers
+requests==2.34.2
+    # via
+    #   -r requirements-pretrain.in
+    #   evaluate
+    #   opentelemetry-exporter-http-transport
+    #   opentelemetry-exporter-otlp-proto-http
+    #   wandb
+rich==15.0.0
+    # via typer
+rouge-score==0.1.2
+    # via lm-eval
+ruff==0.17.3
+    # via -r requirements-pretrain.in
+sacrebleu==2.6.0
+    # via lm-eval
+safetensors==0.8.0
+    # via
+    #   -r requirements-pretrain.in
+    #   transformers
+scikit-learn==1.9.1
+    # via lm-eval
+scipy==1.18.1
+    # via scikit-learn
+setuptools==84.2.1
+    # via
+    #   pytablewriter
+    #   torch
+shellingham==1.5.4
+    # via typer
+six==1.17.0
+    # via
+    #   python-dateutil
+    #   rouge-score
+sniffio==1.3.1
+    # via cwevals
+sqlitedict==2.1.0
+    # via lm-eval
+starlette==1.10.0
+    # via trackio
+sympy==1.14.0
+    # via torch
+tabledata==1.3.5
+    # via pytablewriter
+tabulate==0.10.0
+    # via sacrebleu
+tcolorpy==0.1.7
+    # via pytablewriter
+threadpoolctl==3.7.0
+    # via scikit-learn
+tokenizers==0.23.3
+    # via transformers
+torch==2.15.0
+    # via
+    #   -r requirements-pretrain.in
+    #   flash-attn-4
+    #   liger-kernel
+    #   quack-kernels
+    #   torch-c-dlpack-ext
+torch-c-dlpack-ext==0.1.5
+    # via
+    #   flash-attn-4
+    #   quack-kernels
+torchao @ https://download.pytorch.org/whl/nightly/cu130/torchao-0.19.0.dev20261103%2Bcu130-cp310-abi3-manylinux_2_24_aarch64.manylinux_2_28_aarch64.whl
+    # via -r requirements-pretrain.in
+tqdm==4.70.1
+    # via
+    #   datasets
+    #   evaluate
+    #   huggingface-hub
+    #   lm-eval
+    #   nltk
+    #   transformers
+trackio==0.45.0
+    # via -r requirements-pretrain.in
+transformers==5.22.1
+    # via
+    #   -r requirements-pretrain.in
+    #   flash-linear-attention
+triton==3.9.0
+    # via
+    #   liger-kernel
+    #   torch
+truststore==0.10.5
+    # via
+    #   httpcore2
+    #   httpx2
+typepy==1.3.5
+    # via
+    #   dataproperty
+    #   pytablewriter
+    #   tabledata
+typer==0.27.3
+    # via transformers
+typing-extensions==4.16.0
+    # via
+    #   aiohttp
+    #   aiosignal
+    #   anyio
+    #   apache-tvm-ffi
+    #   cwevals
+    #   flash-attn-4
+    #   httpx2
+    #   huggingface-hub
+    #   lm-eval
+    #   nvidia-cutlass-dsl-libs-base
+    #   nvidia-cutlass-dsl-libs-core
+    #   nvidia-cutlass-dsl-libs-cu12
+    #   nvidia-cutlass-dsl-libs-cu13
+    #   opentelemetry-api
+    #   opentelemetry-exporter-otlp-proto-http
+    #   opentelemetry-sdk
+    #   opentelemetry-semantic-conventions
+    #   pydantic
+    #   pydantic-core
+    #   starlette
+    #   torch
+    #   typing-inspection
+    #   wandb
+typing-inspection==0.4.4
+    # via pydantic
+urllib3==2.8.0
+    # via requests
+uvicorn==0.54.0
+    # via trackio
+uvloop==0.23.0
+    # via uvicorn
+wandb==0.31.0
+    # via -r requirements-pretrain.in
+watchfiles==1.3.0
+    # via uvicorn
+websockets==17.4
+    # via uvicorn
+word2number==1.1
+    # via lm-eval
+xxhash==4.0.2
+    # via
+    #   datasets
+    #   evaluate
+    #   wandb
+yarl==1.25.1
+    # via aiohttp

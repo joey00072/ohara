@@ -19,6 +19,8 @@ class RMSNorm(nn.Module):
 
 
 def rope(x, positions, dim, theta):
+    if dim == 0:
+        return x
     frequencies = theta ** (-torch.arange(0, dim, 2, device=x.device).float() / dim)
     angles = positions.float()[:, None] * frequencies
     cos, sin = angles.cos()[None, :, None], angles.sin()[None, :, None]
@@ -81,9 +83,14 @@ def sparse_attention_reference(q, k, v, indices):
     selected_v = selected_v.reshape(batch * length, -1, k.size(2), dim).transpose(1, 2)
     query = q.reshape(batch * length, heads, 1, dim)
     mask = (indices >= 0).reshape(batch * length, 1, 1, -1)
+    # SDPA backward gives NaN dQ for fully masked rows (e.g. bf16, head_dim 256): attend to
+    # slot 0 instead and zero those rows, matching the kernel's zero output and gradients.
+    empty = ~mask.any(-1, keepdim=True)
     result = F.scaled_dot_product_attention(
-        query, selected_k, selected_v, attn_mask=mask, enable_gqa=groups > 1,
-    )
+        query, selected_k, selected_v, attn_mask=mask | (empty & (torch.arange(mask.size(-1),
+                                                                                device=q.device) == 0)),
+        enable_gqa=groups > 1,
+    ).masked_fill(empty, 0)
     return result.reshape(batch, length, heads, dim)
 
 

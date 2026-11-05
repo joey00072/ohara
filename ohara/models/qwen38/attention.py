@@ -107,6 +107,14 @@ class SparseAttention(nn.Module):
         k, v = (a.unflatten(-1, (cfg.num_kv_heads, cfg.head_dim)) for a in (k, v))
         q = rope(self.q_norm(q), positions, cfg.rotary_dim, cfg.rope_theta)
         k = rope(self.k_norm(k), positions, cfg.rotary_dim, cfg.rope_theta)
+        if context is None and cfg.token_budget >= length and not (self.training and cfg.index_aux_coef):
+            # The budget covers every causal key, so the selection is plain causal
+            # attention. Only the indexer's own KL loss would still need the scores.
+            y = F.scaled_dot_product_attention(
+                *(a.to(v.dtype).transpose(1, 2) for a in (q, k, v)),
+                is_causal=True, enable_gqa=cfg.num_heads != cfg.num_kv_heads,
+            ).transpose(1, 2)
+            return self.output((y * gate.sigmoid()).flatten(-2)), x.new_zeros(())
         index_q, raw_k = self.index_qk(x).split((cfg.index_heads * cfg.index_dim, cfg.index_dim), -1)
         index_q = self.index_q_norm(index_q.unflatten(-1, (cfg.index_heads, cfg.index_dim)))
         index_q = rope(index_q, positions, cfg.rotary_dim, cfg.rope_theta)

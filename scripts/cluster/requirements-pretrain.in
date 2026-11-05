@@ -1,0 +1,28 @@
+# GB300 pretraining env (aarch64 + CUDA 13). Locked into requirements-pretrain.txt by
+# setup_pretrain_env.sh --lock (run on any host; it cross-resolves for aarch64).
+# torch from PyPI: the aarch64 2.15.0 wheel is the CUDA 13.2 build (cuda-toolkit 13.2.2,
+# NCCL 2.30.7, cuDNN 9.26); it runs on the 580 driver via CUDA minor-version compatibility.
+torch==2.15.0
+# torchao: no stable aarch64 binary wheel exists (0.18.0 is x86-only or pure python without
+# the SM100 MXFP8 CUDA kernels). The nightly cu130 aarch64 wheel is built against the
+# torch stable ABI (abi3), so its .so loads into torch 2.15. Mirrored under $OHARA_AR/wheels.
+torchao @ https://download.pytorch.org/whl/nightly/cu130/torchao-0.19.0.dev20261103%2Bcu130-cp310-abi3-manylinux_2_24_aarch64.manylinux_2_28_aarch64.whl
+liger-kernel==0.8.5
+flash-attn-4[cu13]==4.0.0b37
+quack-kernels[cu13]==0.6.5
+nvidia-cutlass-dsl[cu13]==4.8.1
+flash-linear-attention==0.6.0
+huggingface-hub[hf_xet]
+safetensors
+lm-eval==0.4.13
+# repo runtime deps (pyproject [project.dependencies], minus torch) + dev tools
+datasets>=3.1.0
+numpy>=1.26.0
+pyyaml>=6.0
+requests>=2.31.0
+trackio>=0.35.0
+transformers>=4.46.0
+wandb>=0.18.0
+einops
+pytest>=8.3.0
+ruff>=0.8.0

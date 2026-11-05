@@ -1,0 +1,4 @@
+Derived from Dao-AILab/quack 0.6.5 (Apache-2.0).
+Copyright 2025-2026 QuACK team; Han Guo; Tri Dao.
+Modified by the ohara contributors for MXFP8 MoE varlen gathers and epilogues.
+Unmodified support utilities are imported from quack-kernels 0.6.5.

@@ -1,0 +1,151 @@
+import re
+from dataclasses import dataclass
+
+LAYER_KINDS = {
+    "S": "sliding-window attention with its own KV and partial RoPE",
+    "F": "full causal attention with its own KV (NoPE); a KV-bridging source",
+    "G": "global attention whose KV is projected from a bridged hidden state (NoPE)",
+    "P": "token-sparse attention reusing the latest F/G layer's KV and selection",
+}
+
+
+@dataclass
+class Config:
+    """A causal encoder-decoder with SWA, KV bridging and token-sparse KV reuse.
+
+    ``layout`` has one letter per layer (see ``LAYER_KINDS``); ``encoder_layers``
+    marks where the encoder ends. The encoder sees only local (S) and full (F)
+    attention. In the decoder, G layers build global KV from encoder hidden
+    states and P layers attend to a forced recent window plus the ``topk``
+    highest-scoring tokens of the latest F/G layer, reusing its KV.
+    """
+
+    vocab_size: int = 256
+    hidden_size: int = 128
+    layout: str = "SSSFGPPP"
+    encoder_layers: int = 4
+    num_heads: int = 4
+    head_dim: int = 32
+    swa_kv_heads: int = 1
+    global_kv_heads: int = 1  # MQA, as in HySparse2.
+    rotary_dim: int = 16
+    rope_theta: float = 10_000.0
+    # HySparse2 runs F/G/P attention without positions (NoPE); True applies partial RoPE there too.
+    global_rope: bool = False
+    window: int = 128
+    topk: int = 256
+    # "fa": each G layer reads the input of an encoder F layer (HySparse2);
+    # "last": every G layer reads the encoder output (DeepSeek-V4.1 CED);
+    # "none": G layers read their own input, i.e. no encoder-decoder split.
+    bridge: str = "fa"
+    # "forced": sparse layers always select the recent window (HySparse2);
+    # "gated": G/P layers also add a gated own-KV SWA branch (HySparse, CED).
+    decoder_local: str = "forced"
+    # "gated": Qwen3.8 multi-branch gated residual; "mhc": DeepSeek mHC with
+    # Sinkhorn mixing; "mhc_identity": mHC with the mixing fixed to identity
+    # (HySparse2's simplification); "plain": one pre-norm residual stream.
+    residual: str = "gated"
+    branches: int = 4
+    # Under autocast the residual is stored in the compute dtype; True keeps it in FP32.
+    fp32_residual: bool = False
+    residual_rank: int = 16
+    sinkhorn_iters: int = 20
+    num_experts: int = 8
+    top_k: int = 2
+    expert_dim: int = 64
+    # Routed gate/up storage: "split" (w_gate, w_up) or "w13" (one interleaved parameter, no
+    # per-step gate/up cache or gradient split; see GroupedMoE).
+    expert_layout: str = "split"
+    fused_norm_rope: bool = False  # Fused QK RMSNorm + partial RoPE on S layers (same math).
+    z_loss: float = 0.0  # Logit z-loss coefficient (training loss only).
+    quantile_balancing: bool = False
+    router_aux_coef: float = 0.001
+    ngram_layers: tuple = (2,)  # One-based layers that receive an n-gram module each.
+    ngram_vocab: int = 257
+    ngram_heads: int = 2
+    ngram_dim: int = 128
+    ngram_seed: int = 1234
+    conv_size: int = 4
+    eos_token_id: int = 0
+    rms_eps: float = 1e-6
+    init_std: float = 0.02
+    backend: str = "auto"  # "torch" runs every op through its reference path (attention and experts).
+    # Sliding-window kernel (ohara.kernels.attention.sliding_window_attention): "triton", "fa4",
+    # "auto" (FA4 on SM100 when installed), "flex", "flex_flash", or "torch" for dense masked
+    # SDPA in every attention kind. F/G layers run cuDNN SDPA ("auto"/"fa4": FA4 where the
+    # selection needs the LSE), P layers the index kernel. FA4 breaks the torch.compile graph.
+    attention_backend: str = "triton"
+    mtp_steps: int = 1
+    mtp_loss_coef: float = 0.1
+    selection_chunk: int = 256
+    # Exclusive self attention (Zhai 2026): drop each head's output component along the
+    # token's own value. "none", "all", "swa" (S layers), "global" (F/G/P layers),
+    # "encoder", "decoder", or "lastN" for the final N layers.
+    xsa: str = "none"
+    # "fused": one q+gate and one k+v matrix, all on Muon. "qwen": Qwen3.8 §3.1 layout, with
+    # separate q and gate projections, Muon orthogonalizing q/k/v one head at a time, and
+    # routers, attention gates and low-rank projections on AdamW.
+    optimizer_layout: str = "fused"
+    # Qwen3.8 GatedNorm on each block's pre-norm: RMSNorm(u) * sigmoid(W2 SiLU(W1 RMSNorm(u))).
+    gated_norm: bool = False
+
+    def __post_init__(self):
+        self.ngram_layers = tuple(self.ngram_layers)
+        if set(self.layout) - set(LAYER_KINDS):
+            raise ValueError(f"layout letters must be in {''.join(LAYER_KINDS)}")
+        if not 0 <= self.encoder_layers <= len(self.layout):
+            raise ValueError("encoder_layers must split the layout")
+        if set(self.layout[:self.encoder_layers]) & {"G"}:
+            raise ValueError("G layers belong to the decoder")
+        first_global = min((self.layout.find(c) for c in "FG" if c in self.layout), default=len(self.layout))
+        if "P" in self.layout[:first_global]:
+            raise ValueError("a P layer needs an earlier F or G layer to reuse")
+        if self.bridge not in {"fa", "last", "none"}:
+            raise ValueError("bridge must be fa, last or none")
+        if self.bridge == "fa" and "G" in self.layout and "F" not in self.layout[:self.encoder_layers]:
+            raise ValueError("bridge=fa needs an F layer in the encoder")
+        if self.decoder_local not in {"forced", "gated"}:
+            raise ValueError("decoder_local must be forced or gated")
+        if self.residual not in {"gated", "mhc", "mhc_identity", "plain"}:
+            raise ValueError("residual must be gated, mhc, mhc_identity or plain")
+        if self.residual == "plain":
+            self.branches = 1
+        if self.num_heads % self.swa_kv_heads or self.num_heads % self.global_kv_heads:
+            raise ValueError("query heads must be divisible by KV heads")
+        if self.rotary_dim % 2 or not 0 < self.rotary_dim <= self.head_dim:
+            raise ValueError("rotary_dim must be even and fit the head")
+        if self.window < 1 or self.topk < 0:
+            raise ValueError("window must be positive and topk nonnegative")
+        if self.top_k > self.num_experts:
+            raise ValueError("top_k exceeds num_experts")
+        if self.expert_layout not in {"split", "w13"}:
+            raise ValueError("expert_layout must be split or w13")
+        if any(not 1 <= layer <= len(self.layout) for layer in self.ngram_layers):
+            raise ValueError("ngram_layers must name existing layers (one-based)")
+        if self.ngram_dim % (2 * self.ngram_heads):
+            raise ValueError("ngram_dim must be divisible by twice ngram_heads")
+        if self.attention_backend not in {"auto", "triton", "fa4", "flex", "flex_flash", "torch"}:
+            raise ValueError("attention_backend must be auto, triton, fa4, flex, flex_flash or torch")
+        if self.optimizer_layout not in {"fused", "qwen"}:
+            raise ValueError("optimizer_layout must be fused or qwen")
+        if not (self.xsa in {"none", "all", "swa", "global", "encoder", "decoder"}
+                or re.fullmatch(r"last\d+", self.xsa)):
+            raise ValueError("xsa must be none, all, swa, global, encoder, decoder or lastN")
+
+    @property
+    def num_layers(self):
+        return len(self.layout)
+
+    def exclusive(self, layer):
+        """Whether the zero-based ``layer`` uses exclusive self attention."""
+        if self.xsa.startswith("last"):
+            return layer >= self.num_layers - int(self.xsa[4:])
+        kind = self.layout[layer]
+        return {
+            "none": False,
+            "all": True,
+            "swa": kind == "S",
+            "global": kind in "FGP",
+            "encoder": layer < self.encoder_layers,
+            "decoder": layer >= self.encoder_layers,
+        }[self.xsa]

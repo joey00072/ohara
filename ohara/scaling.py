@@ -297,8 +297,13 @@ class WarmupStableDecayScheduler:
     warmup_iters: int = 40
     warmdown_ratio: float = 0.65
     final_lr_fraction: float = 0.05
+    # "linear", or "1-sqrt" (Hägele et al. 2024, https://arxiv.org/abs/2405.18392): the
+    # multiplier is 1 - sqrt(fraction of the decay elapsed), which beats linear on long runs.
+    decay_shape: str = "linear"
 
     def __post_init__(self) -> None:
+        if self.decay_shape not in {"linear", "1-sqrt"}:
+            raise ValueError("decay_shape must be linear or 1-sqrt")
         if self.learning_rate <= 0 or self.max_iters < 1:
             raise ValueError("learning_rate and max_iters must be positive")
         if self.warmup_iters < 0:
@@ -321,6 +326,8 @@ class WarmupStableDecayScheduler:
         if warmdown_iters == 0 or step <= warmdown_start:
             return self.learning_rate
         remaining = (self.max_iters - step) / warmdown_iters
+        if self.decay_shape == "1-sqrt":
+            remaining = 1 - math.sqrt(1 - remaining)
         multiplier = remaining + (1 - remaining) * self.final_lr_fraction
         return self.learning_rate * multiplier
 
