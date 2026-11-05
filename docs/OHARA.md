@@ -8,7 +8,7 @@
 | Repo | Contents |
 |---|---|
 | `joey00072/ohara-d28-a1b-stage1` (weights) | `main` = final step 42,385. Branches `step-042385`, `step-038146` (90%), `step-033908` (80%). Tags `final` (42,385) and `pre_decay` (29,669). The 10-60% milestone branches were rotated out (newest 3 kept). Weights are bf16, except the n-gram tables of the two exports made from full checkpoints, which are fp32 (section 8.6). |
-| `joey00072/ohara-d28-a1b-stage1-state` (full resumable state) | `checkpoints/step_00042385` (final), `step_00041197`, `step_00038880`, and the pinned `step_00029669` (`pre_decay`). Each includes optimizer state, data position and RNG, plus `run/`: run config, data manifest, code tarball and launch command. |
+| `joey00072/ohara-d28-a1b-stage1-state` (full resumable state) | `checkpoints/step_00042385` (final), `step_00041197`, `step_00038880`, and the pinned `step_00029669` (`pre_decay`). Each includes optimizer state, data position and RNG, plus `run/`: run config, data manifest, and the first code snapshot with its launch command. `provenance/` holds all six code snapshots and launch commands (section 9). |
 
 **W&B** (project `joey00072/ohara-pretrain`):
 
@@ -51,7 +51,7 @@ constant-then-decay schedule (WSD, 30% decay). By our model-FLOP estimator that 
   - above Qwen3-1.7B-Base on HellaSwag and PIQA;
   - above Qwen3-4B-Base on HellaSwag;
   - unresolved against Qwen3-8B on HellaSwag and PIQA;
-  - below Qwen3-4B/8B on ARC-C and BoolQ, and below Qwen3-8B on ARC-E and WinoGrande.
+  - below Qwen3-4B/8B on ARC-C, WinoGrande and BoolQ, and below Qwen3-8B on ARC-E.
 - **BoolQ** is the weakest result and was not decontaminated.
 
 This is a stage-1 report. Context extension, a paired offline evaluation and controlled ablations
@@ -87,11 +87,14 @@ context, with the GPT-2 tokenizer. The baseline was the Qwen3.8-Next hybrid [2]:
 plus gated full attention. Logs are on the `research` branch: `docs/hybrid_arch_search.md`,
 `examples/arch_search.py` and `scripts/ladder/`.
 
-Against that baseline, the final variant (256 experts, 16x n-gram tables, forced local window):
+Against that baseline:
 
-- leads by about 0.004 bpb at 3e18 / 2k (single seed, LR optima not bracketed);
-- is about even at 16k;
-- trails by about 0.002 bpb at 1e18 for 8k-32k.
+- **At 3e18 / 2k**, the production configuration (256 experts, 16x n-gram tables, forced local
+  window) leads by about 0.004 bpb (single seed, LR optima not bracketed).
+- **At 16k-32k**, the comparisons used the *gated* local branch instead of the forced window:
+  that variant is about even at 16k and trails by about 0.002 bpb at 1e18 for 8k-32k.
+- **The production forced window** costs a further 0.001-0.003 bpb at 16-32k, so the production
+  configuration likely trails the baseline slightly at long context.
 
 The search therefore supports "competitive with a strong hybrid baseline", not "better".
 
@@ -146,7 +149,7 @@ single seeds.
 | Choice | Evidence |
 |---|---|
 | **mHC-identity residual** | Beats Qwen's gated 4-branch residual by 0.006-0.009 bpb. Sinkhorn mixing adds nothing over identity; a single stream is worst. |
-| **Forced local window in P layers** (no own-KV SWA branch) | Against the gated SWA branch: -0.0017 bpb at 2k but +0.001 at 16k and +0.003 at 32k (1e18, d12); +0.005 at 16k (d6); and an early finding that the forced window alone loses 0.009. The search concluded that the gated branch matters at long context. We chose the forced window for KV simplicity, **against** that long-context evidence, at an estimated 0.001-0.009 bpb cost. |
+| **Forced local window in P layers** (no own-KV SWA branch) | Against the gated SWA branch: -0.0017 bpb at 2k but +0.001 at 16k and +0.003 at 32k (1e18; d12 at 16k, d10 at 32k); +0.005 at 16k (d6); and an early finding that the forced window alone loses 0.009. The search concluded that the gated branch matters at long context. We chose the forced window for KV simplicity, **against** that long-context evidence, at an estimated 0.001-0.009 bpb cost. |
 | **CED bridging** (`bridge=last`) | About neutral in quality (-0.0003 without it, 2 seeds). Kept for its intended inference property: the decoder reads a fixed encoder memory. A shallow encoder starves the decoder at long context, hence the 14/14 split. The prefill saving is not implemented or measured here. |
 | **Top-k budget** | At 2k, k from 64 to 512 is within 0.002 bpb. P layers see 9-31% of a 2k context, so selection is active, but the tested budgets made little measured difference. |
 | **Expert width 448** | 512 costs 6.4% more FLOPs for no measurable gain. |
@@ -171,10 +174,14 @@ the LR optima and the schedule shape were used.
 
 **Stability.**
 
-- No steps were skipped and no rollbacks occurred.
+- No steps were skipped and the health monitor triggered no rollbacks. Restarts after failures
+  did replay steps from the last checkpoint (section 8).
 - The health monitor raised 10 gradient-norm spike alerts. The largest were 2.41 (z=19.1) at
-  step 5,422 and 1.63 (z=22.8) at step 33,255. Clipping at 0.5 absorbed all of them, and training
-  loss showed no corresponding spikes.
+  step 5,422 and 1.63 (z=22.8) at step 33,255.
+- Only 4 of the 10 exceeded the 0.5 clip threshold. The other 6 were small in absolute terms:
+  their high z-scores reflect decay-phase norms of about 0.03. One alert is the decay-boundary
+  step itself.
+- Training loss showed no corresponding spikes within 30 steps of any alert.
 - Curves are in W&B run `stage1-d28` (`train/loss`, `train/grad_norm`, `val/*`, `bench/*`).
 
 ## 4. Data
@@ -299,7 +306,8 @@ FSDP alone did not improve MFU (12.4% -> 11.8%). The gain came from the sequence
 ## 6. Results
 
 **Validation.** Pooled bpb over 17 sources; z-loss is excluded. Steps 3,616-4,000 were trained
-twice after a hang (section 8). The step-4,000 row uses the surviving trajectory.
+twice after a hang (section 8); this is the only replay that overlaps a validation step. The
+step-4,000 row uses the surviving trajectory.
 
 | Step | Tokens | Val loss | Pooled bpb |
 |---|---|---|---|
@@ -317,7 +325,7 @@ This is not a paired comparison:
 | | Ohara | Qwen3 |
 |---|---|---|
 | Evaluator | In-training validator | Offline evaluator (`scripts/eval/evaluate.py`) |
-| Tokens | About 1.18M Feistel-shuffled 4k windows across all of a source's validation files | The first 1M contiguous tokens of one file per source |
+| Tokens | About 1.18M tokens per source, in Feistel-shuffled 4k windows across all of the source's validation files | The first 1M contiguous tokens of one file per source |
 | Scoring | EOS-target nats counted | Zero-byte targets dropped |
 
 Consequences:
@@ -360,6 +368,10 @@ a seed, not with lm-eval's sampler.
 - **Resolution rule:** a difference counts as resolved only when it exceeds about two combined
   standard errors (Ohara's 1000-example SE plus Qwen3's full-set SE). That is roughly 3-4 points
   depending on the task.
+- **Fragile labels:** labels within about 0.2 SE of the threshold (ARC-E and WinoGrande vs
+  Qwen3-4B) can flip with rounding. 10-shot comparisons also carry a systematic offset from the
+  different few-shot samplers. HellaSwag and WinoGrande are 0-shot on both sides and are the
+  cleanest comparisons.
 
 | Task | Ohara pre-decay (29,669) | **Ohara final (42,385)** | Qwen3-1.7B | Qwen3-4B | Qwen3-8B |
 |---|---|---|---|---|---|
@@ -371,7 +383,7 @@ a seed, not with lm-eval's sampler.
 | BoolQ (acc; not decontaminated) | 0.686 | **0.714** | 0.825 | 0.864 | 0.882 |
 | MMLU-cloze (acc_norm) | 0.413 | **0.473** | not run | not run | not run |
 | 7-task average (acc_norm where defined, else acc) | 0.638 | **0.695** | | | |
-| 6-task average without BoolQ | 0.634 | **0.691** | | | |
+| 6-task average without BoolQ | 0.631 | **0.691** | | | |
 
 **Comparison with Qwen3**, differences in points with the resolution rule above:
 
@@ -395,7 +407,7 @@ Context for these comparisons:
 
 This excludes replayed steps after restarts, evaluation and compilation. Wall-clock was 21.5 h
 from the first optimizer step (2026-11-04 16:10 UTC) to the last (2026-11-05 13:39 UTC),
-including restarts. The 72-GPU phase ran 18.3 h.
+including restarts. The 72-GPU phase ran 18.2 h from its first step (19:28 UTC).
 
 ## 7. Observations
 
@@ -407,7 +419,7 @@ Production observations, not controlled ablations.
 - **Recipe:** absolute LRs from the ladder were used instead of sqrt(batch) scaling. The scaled
   LR (x4.2 at the 8M batch) made the 36-GPU loss climb in a pre-launch run.
 - **Decay phase:** over the last 90B tokens, pooled validation bpb fell 0.061 and the 7-task
-  average rose 5.6 points (6-task without BoolQ: 5.7). That change combines four things:
+  average rose 5.6 points (6-task without BoolQ: 6.1). That change combines four things:
   - LR decay;
   - a data-mix change toward higher-quality and decay-only sources;
   - the FP8 -> bf16 head switch;
@@ -415,9 +427,10 @@ Production observations, not controlled ablations.
 - **No control was run** (a stable-mix decay branch).
 - **Part of the bpb drop is domain shift:** decay-only validation sources fell the most (dolmino
   0.623 -> 0.489, finemath_4plus 0.563 -> 0.470).
-- **The early benchmark jump is mostly BoolQ.** In the first 331 decay steps the 7-task average
-  rose 2.6 points; BoolQ alone (+6.0) contributed 0.9 of them. Without BoolQ the average went
-  0.634 -> 0.651 by step 30,000 and 0.691 at the end, so less than a third of the gain came early.
+- **BoolQ is about a third of the early benchmark jump.** In the first 331 decay steps the 7-task
+  average rose 2.6 points; BoolQ alone (+6.0) contributed 0.9 of them. Without BoolQ the average went
+  0.631 -> 0.651 by step 30,000 and 0.691 at the end, so about a third of the gain (2.0 of 6.1
+  points) came early.
   The BoolQ jump is consistent with Dolmino's FLAN-format data, but this is not established.
 
 ## 8. Production lessons
@@ -440,12 +453,16 @@ The full incident log (I1-I43) is in `docs/pretrain/INCIDENTS.md` on the `resear
 5. **A training-loss cliff at a schedule boundary is mostly the data mix.**
    - At the decay start the logged training loss fell about 0.26 nats: from 2.083 (mean over steps
      29,400-29,660, FP8 head, stable mix) to 1.820 (29,670-29,700, bf16 head, decay mix). The LR
-     multiplier was still at least 0.97.
+     multiplier was still at least 0.95.
    - Weighting the same model's per-source validation losses (step 29,500, bf16) by the two
      manifests predicts 2.026 for the stable mix and 1.843 for the decay mix. The mix change alone
      therefore accounts for about 0.18 nats.
-   - At most about 0.08 nats is left for FP8 logit error, z-loss and train/val differences
-     together. The stable-phase train-vs-validation gap was about 0.06.
+   - Subtracting this held-out estimate leaves about 0.081 nats unexplained. This is an estimate,
+     not a bound on FP8 error: reweighted validation losses only approximate the training-batch mix
+     effect, and the remaining contributors can offset each other. Those contributors are FP8 logit
+     error, z-loss, train/val differences (the stable-phase gap was about 0.06), early adaptation to
+     the newly added sources (Dolmino and FineMath-4+ are 18.5% of the decay mix and fall fast once
+     trained on), and the start of LR decay.
    - The FP8 head's effect on quality was not isolated; a small-scale gate measured +1.1% loss for
      full-run FP8. Compare runs on `val/*`.
 6. **Full-checkpoint exports need RAM.**
@@ -483,8 +500,11 @@ Notes on the snapshots:
 - **Unused:** a seventh directory, `code-20261104T160109`, is a pre-launch snapshot that never
   trained.
 - **Metadata:** the last four snapshots carry a copied `SNAPSHOT.json` (`tree_sha1`
-  f0548392d51b), so their metadata does not identify their patches. Those are in the state repo's
-  code tarballs.
+  f0548392d51b), so their metadata does not identify their patches.
+- **Published provenance:** all six snapshots, every launch command and SHA-256 hashes are in the
+  state repo under `provenance/` (`README.md`, `MANIFEST.json`). Note that the per-checkpoint
+  `checkpoints/*/run/code.tar.gz` and `launch_command.sh` contain only the *first* snapshot
+  (`code`, tree 9397731ffcbd) and its original command; use `provenance/` instead.
 - **Master:** master matches the final snapshot byte for byte on the core model, data,
   validation, benchmark, trainer, FSDP, kernel, optimizer, supervisor and entry-point files.
 
@@ -527,8 +547,8 @@ uv run python scripts/launch/hf_fetch_checkpoint.py --repo joey00072/ohara-d28-a
   --run-dir $RUN --step latest   # or pre_decay
 ```
 
-Exact per-snapshot launch commands are in `runs/stage1/launch_command*.sh` and in the state
-repo's `checkpoints/*/run/`.
+Exact per-snapshot launch commands are in the state repo's `provenance/` folder (from
+`runs/stage1/launch_command*.sh`).
 
 ## 10. Limitations and next steps
 
