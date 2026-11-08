@@ -14,6 +14,7 @@ docs/pretrain/long_context.md.
 
 import math
 import weakref
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Callable, Iterator
@@ -21,6 +22,7 @@ from typing import Callable, Iterator
 import torch
 
 from ohara.distributed.context_parallel import Local
+from ohara.kernels.attention import document_ends, document_starts
 from ohara.kernels.rope import YaRN, rope
 
 
@@ -146,6 +148,27 @@ class _HostCache:
         return x
 
 
+@contextmanager
+def _quiet(fn):
+    """The replay in backward must not count routing twice: restore ``expert_counts`` and drop the
+    quantile-balancing samples it appends (``fn.experts``: the MoE modules ``fn`` runs)."""
+    experts = getattr(fn, "experts", ())
+    counts = [m.expert_counts.clone() for m in experts]
+    samples = [m.qb_samples.size(0) if hasattr(m, "qb_samples") else 0 for m in experts]
+    # The trainer's quantile solve reads ``qb_parts`` (a list of per-call sample blocks, ohara.distributed.
+    # expert_parallel); restoring only ``qb_samples`` let the replay append every sample a second time (P29).
+    parts = [len(m.qb_parts) if isinstance(getattr(m, "qb_parts", None), list) else None for m in experts]
+    try:
+        yield
+    finally:
+        for m, c, n, p in zip(experts, counts, samples, parts):
+            m.expert_counts.copy_(c)
+            if hasattr(m, "qb_samples"):
+                m.qb_samples = m.qb_samples[:n]
+            if p is not None:
+                del m.qb_parts[p:]
+
+
 class _Recompute(torch.autograd.Function):
     """Run ``fn`` without a graph; in backward re-run it with one and backpropagate (reentrant
     checkpointing). ``offload[i]`` moves input i to pinned host memory between the passes."""
@@ -168,7 +191,7 @@ class _Recompute(torch.autograd.Function):
         inputs = [x if entry is None else ctx.host.fetch(entry) for x, entry in zip(ctx.saved_tensors, ctx.hosted)]
         inputs = [x.detach().requires_grad_(r) for x, r in zip(inputs, ctx.requires)]
         device, enabled, dtype = ctx.autocast
-        with torch.enable_grad(), torch.autocast(device, dtype, enabled=enabled):
+        with torch.enable_grad(), torch.autocast(device, dtype, enabled=enabled), _quiet(ctx.fn):
             outputs = ctx.fn(*inputs)
         pairs = [(o, g) for o, g in zip(outputs, grads) if g is not None and o.requires_grad]
         torch.autograd.backward([o for o, _ in pairs], [g for _, g in pairs])
@@ -178,6 +201,18 @@ class _Recompute(torch.autograd.Function):
 
 def _backend(cfg):
     return "torch" if cfg.backend == "torch" else getattr(cfg, "attention_backend", "auto")
+
+
+def _rope(x, positions, dim, theta, scaling=None):
+    """``rope`` that also takes (B, T) per-token positions (document masking restarts them)."""
+    if positions.ndim == 1:
+        return rope(x, positions, dim, theta, scaling)
+    return rope(x.flatten(0, 1)[None], positions.flatten(), dim, theta, scaling).view(x.shape)
+
+
+def _documents(state):
+    starts = getattr(state, "starts", None)
+    return {} if starts is None else dict(starts=starts, ends=state.ends)
 
 
 def _project(module, x, source, positions, scaling):
@@ -190,33 +225,35 @@ def _project(module, x, source, positions, scaling):
     q = module.q_norm(q)
     if module.kind == "S":
         k, v = module._kv(module.kv, module.k_norm, x)
-        return (rope(q, positions, cfg.rotary_dim, cfg.rope_theta),
-                rope(k, positions, cfg.rotary_dim, cfg.rope_theta), v)
+        return (_rope(q, positions, cfg.rotary_dim, cfg.rope_theta),
+                _rope(k, positions, cfg.rotary_dim, cfg.rope_theta), v)
+    theta = getattr(cfg, "long_rope_theta", 0.0) or cfg.rope_theta  # ABF on F/G/P only
     if cfg.global_rope:
-        q = rope(q, positions, cfg.rotary_dim, cfg.rope_theta, scaling)
+        q = _rope(q, positions, cfg.rotary_dim, theta, scaling)
         if scaling is not None:
             q = scaling.scale_query(q)
     if module.kind == "P":
         return (q,)
     k, v = module._kv(module.kv, module.k_norm, source)
     if cfg.global_rope:
-        k = rope(k, positions, cfg.rotary_dim, cfg.rope_theta, scaling)
+        k = _rope(k, positions, cfg.rotary_dim, theta, scaling)
     return q, k, v
 
 
 def _core(module, qkv, state, context):
     """The only part with sequence exchanges; never recomputed."""
     cfg, backend = module.cfg, _backend(module.cfg)
+    docs = _documents(state)
     if module.kind == "S":
-        return context.window_attention(*qkv, cfg.window, backend)
+        return context.window_attention(*qkv, cfg.window, backend, **docs)
     if module.kind == "P":
-        return context.sparse_attention(qkv[0], *state.kv, state.selection, cfg.window, backend)
+        return context.sparse_attention(qkv[0], *state.kv, state.selection, cfg.window, backend, **docs)
     q, k, v = qkv
     k, v = context.gather_kv(k, v)
     state.kv = (k, v)
     if not module.selects:
-        return context.causal_attention(q, k, v, backend=backend)
-    y, state.selection = context.causal_attention(q, k, v, (cfg.window, cfg.topk), backend)
+        return context.causal_attention(q, k, v, backend=backend, **docs)
+    y, state.selection = context.causal_attention(q, k, v, (cfg.window, cfg.topk), backend, **docs)
     return y
 
 
@@ -241,7 +278,20 @@ def _source(module, state):
     return state.sources[module.source] if cfg.bridge == "fa" else state.encoder_output
 
 
+def _run_pre_hooks(layer):
+    """Fire ``layer``'s forward pre-hooks: the CP path calls the layer's submodules, never ``Layer.forward``, so
+    hooks a wrapper put on the block (StepSharded's per-block all-gather of this step's weights) would not run
+    and the layer would compute with stale unsharded buffers (S4 job 4699: loss 9.5 from init-time weights).
+    Hooks that take kwargs (FSDP2's unshard/reshard) cannot be driven this way: refuse them."""
+    if layer._forward_pre_hooks_with_kwargs:
+        raise NotImplementedError("context.forward=cp supports fsdp_impl='step' (StepSharded) or no sharding; "
+                                  "FSDP2 per-block hooks are not driven by the CP forward")
+    for hook in list(layer._forward_pre_hooks.values()):
+        hook(layer, ())
+
+
 def _layer(layer, residual, state, context, scaling, recompute, host):
+    _run_pre_hooks(layer)
     module = layer.attention
     if module.exclusive or module.local:
         raise NotImplementedError("XSA and the own-KV decoder SWA branch are not wired for CP")
@@ -270,16 +320,20 @@ def _layer(layer, residual, state, context, scaling, recompute, host):
     def finish(residual, y):
         return _finish(layer, residual, *layer.attention_mixer.read(residual), y, context)
 
+    finish.experts = [m for m in layer.modules() if hasattr(m, "expert_counts")]
+
     qkv = _Recompute.apply(project, (offload,) + (False,) * len(extra), host, residual, *extra)
     y = _core(module, qkv, state, context)
     return _Recompute.apply(finish, (offload, False), host, residual, y)
 
 
-def _ngram(module, residual, lookup, context, recompute, host):
-    """The n-gram block keeps many FP32 4-branch tensors; recompute it under the selective policy."""
+def _ngram(module, residual, lookup, context, recompute, host, positions=None):
+    """The n-gram block keeps many FP32 4-branch tensors; recompute it under the selective policy.
+    ``positions``: in-document positions under document masking."""
+    within = {} if positions is None else dict(positions=positions)
     if recompute == "none":
-        return module(residual, lookup, context)
-    return _Recompute.apply(lambda r, e: (module(r, e, context),), (host is not None, False), host,
+        return module(residual, lookup, context, **within)
+    return _Recompute.apply(lambda r, e: (module(r, e, context, **within),), (host is not None, False), host,
                             residual, lookup)[0]
 
 
@@ -289,12 +343,16 @@ def forward(model, tokens, targets=None, context=None, scaling=None, *, recomput
 
     Returns logits (no targets) or the per-rank loss whose mean over CP ranks is the global
     loss; replicated gradients then need an average over CP ranks (DDP/FSDP over dp x cp, or
-    ``context_parallel.synchronize_gradients``). MTP is not supported.
+    ``context_parallel.synchronize_gradients``). MTP is not supported. ``cfg.document_mask``
+    (packed documents) is supported at CP=1 (``Local``) only.
     """
     cfg = model.config
     if cfg.mtp_steps and targets is not None and model.training:
         raise NotImplementedError("MTP is off in final_v2 and not wired for CP")
     context = context or Local()
+    document_mask = getattr(cfg, "document_mask", False)
+    if document_mask and context.size > 1:
+        raise NotImplementedError("document masking is not wired for context parallelism (cp > 1)")
     host = _HostCache() if offload else None
     embeddings = model.embedding(tokens)
     if torch.is_autocast_enabled(tokens.device.type) and not getattr(cfg, "fp32_residual", True):
@@ -303,13 +361,18 @@ def forward(model, tokens, targets=None, context=None, scaling=None, *, recomput
     lookups = [ngram.lookup(tokens, context) for ngram in model.ngrams]
     state = SimpleNamespace(positions=context.local_positions(tokens.size(1), tokens.device), kv=None,
                             selection=None, sources=[], encoder_output=None)
+    if document_mask:
+        state.starts = document_starts(tokens, cfg.eos_token_id)
+        state.ends = document_ends(state.starts)
+        state.positions = state.positions - state.starts
     router_losses = []
     for i, layer in enumerate(model.layers):
         if i == cfg.encoder_layers and model.encoder_readout is not None:
             state.encoder_output = model.encoder_readout(residual)
         for slot, at in enumerate(cfg.ngram_layers):
             if at == i + 1:
-                residual = _ngram(model.ngrams[slot], residual, lookups[slot], context, recompute, host)
+                residual = _ngram(model.ngrams[slot], residual, lookups[slot], context, recompute, host,
+                                  state.positions if document_mask else None)
         residual, router_loss = _layer(layer, residual, state, context, scaling, recompute, host)
         router_losses.append(router_loss)
     hidden = model.readout(residual)

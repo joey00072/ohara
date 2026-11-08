@@ -168,6 +168,15 @@ def export_hf(state, cfg, out_dir, *, tokenizer=None, dtype=torch.bfloat16, max_
     return out
 
 
+def _rope_note(cfg):
+    long = getattr(cfg, "long_rope_theta", 0.0)
+    if not long:
+        return ""
+    return (f" RoPE: base {cfg.rope_theta:g} on the S (sliding-window) layers and {long:g} on the F/G/P layers"
+            f" (ABF, `long_rope_theta` in config.json); load it with ohara code that has"
+            f" `HybridConfig.long_rope_theta`, since older code drops the field and runs the wrong RoPE.")
+
+
 def model_card(cfg, tensors, info):
     params = sum(t.numel() for t in tensors.values())
     facts = "\n".join(f"| {k} | {v} |" for k, v in info.items())
@@ -180,7 +189,7 @@ tags: [ohara, hybrid, moe, pretraining-checkpoint]
 
 Intermediate pretraining checkpoint of the ohara hybrid causal encoder-decoder
 (SWA + KV-bridged global + token-sparse attention, mHC residual, n-gram memory, MoE).
-Not instruction tuned. {params / 1e9:.2f}B stored parameters,
+Not instruction tuned.{_rope_note(cfg)} {params / 1e9:.2f}B stored parameters,
 layout `{cfg.layout}` ({cfg.encoder_layers} encoder layers), hidden {cfg.hidden_size},
 {cfg.num_experts} experts top-{cfg.top_k}, vocab {cfg.vocab_size}.
 

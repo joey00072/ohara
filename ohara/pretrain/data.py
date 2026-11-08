@@ -4,6 +4,12 @@ Layout (written by ``scripts/data/prepare.py``)::
 
     <root>/<source>/<part>/<index>.bin    little-endian uint32 tokens, every document + EOS
     <root>/<source>/<part>/<index>.json   sidecar; a shard counts only once its sidecar exists
+    <root>/<source>/<part>/<index>.mask   SFT shards only: uint8 per token, 1 = supervised target
+
+SFT shards (sidecar ``"sft": true``, written by the SFT packer) hold ``rows`` rows of exactly
+``row_len`` tokens plus one trailing EOS, so window ``i`` is row ``i`` plus the next token. Their
+targets are ``-1`` (ignored) where the ``.mask`` of the target token is 0. ``row_len`` must equal
+``seq_len``. SFT and pretraining sources can share one manifest.
 
 A source is an ordered list of parts. Parts are append-only: a part is read to the end
 (shuffled within) before the next one starts, so extending a run past its budget means
@@ -43,6 +49,8 @@ import torch
 
 EOS_ID = 151643  # Qwen3 "<|endoftext|>": appended after every document
 TOKEN_DTYPE = np.dtype("<u4")
+MASK_DTYPE = np.dtype("u1")
+IGNORE_INDEX = -1  # target of an unsupervised SFT token (the trainer's cross-entropy ignore_index)
 BLOCK = 4096  # global sequences per mixing block
 SHUFFLE = "feistel"  # within-part window permutation; recorded in the state
 
@@ -112,15 +120,53 @@ class _Part:
         # Kept window k is raw window k + #(skipped <= it): a searchsorted over skip - rank.
         self._skip = skip - np.arange(skip.size)
         self.digest = zlib.crc32(skip.tobytes()) if skip.size else None
+        self.sft = self._check_sft(sizes)
 
-    def read(self, window: int) -> np.ndarray:
+    def _check_sft(self, sizes) -> bool:
+        """A part is SFT when its first sidecar says ``"sft": true``; then every shard must be an
+        SFT shard of ``row_len == seq_len`` with ``rows * row_len + 1`` tokens and a ``.mask`` of the
+        same length. Pretraining parts read only one sidecar (thousands of shards on NFS)."""
+        if not self.files or not json.loads(self.files[0].with_suffix(".json").read_text()).get("sft"):
+            return False
+        for f, size in zip(self.files, sizes.tolist()):
+            meta = json.loads(f.with_suffix(".json").read_text())
+            where = f"{f.parent.parent.name}/{f.parent.name}/{f.name}"
+            if not meta.get("sft"):
+                raise ValueError(f"{where}: SFT and non-SFT shards mixed in one part")
+            row_len = int(meta.get("row_len", 0))
+            if row_len != self.seq_len:
+                raise ValueError(f"{where}: SFT row_len {row_len} != seq_len {self.seq_len}")
+            rows = int(meta.get("rows", (size - 1) // row_len))
+            if size != rows * row_len + 1 or int(meta.get("tokens", size)) != size:
+                raise ValueError(f"{where}: {size} tokens, expected rows x row_len + 1 = {rows * row_len + 1}")
+            mask = f.with_suffix(".mask")
+            if not mask.exists() or mask.stat().st_size != size * MASK_DTYPE.itemsize:
+                raise ValueError(f"{where}: missing or truncated {mask.name}")
+        return True
+
+    def _locate(self, window: int) -> tuple[int, int]:
+        """(shard, first token) of kept window ``window``."""
         if self.excluded:
             window += int(np.searchsorted(self._skip, window, side="right"))
-        # One positioned read per window: no file handles or mappings held across thousands of shards.
         shard = int(np.searchsorted(self.offsets, window, side="right")) - 1
-        start = (window - int(self.offsets[shard])) * self.seq_len
+        return shard, (window - int(self.offsets[shard])) * self.seq_len
+
+    def read(self, window: int) -> np.ndarray:
+        # One positioned read per window: no file handles or mappings held across thousands of shards.
+        shard, start = self._locate(window)
         return np.fromfile(self.files[shard], dtype=TOKEN_DTYPE, count=self.seq_len + 1,
                            offset=start * TOKEN_DTYPE.itemsize)
+
+    def read_with_mask(self, window: int) -> tuple[np.ndarray, np.ndarray | None]:
+        """Tokens of the window and, for SFT parts, the supervision mask of the same tokens."""
+        shard, start = self._locate(window)
+        tokens = np.fromfile(self.files[shard], dtype=TOKEN_DTYPE, count=self.seq_len + 1,
+                             offset=start * TOKEN_DTYPE.itemsize)
+        if not self.sft:
+            return tokens, None
+        mask = np.fromfile(self.files[shard].with_suffix(".mask"), dtype=MASK_DTYPE, count=self.seq_len + 1,
+                           offset=start * MASK_DTYPE.itemsize)
+        return tokens, mask
 
 
 _M64 = (1 << 64) - 1
@@ -186,13 +232,22 @@ class _Source:
                                       _seed(self.seed, self.name, self.parts[part].name, epoch))
         return self._perm[key]
 
-    def read(self, k: int) -> np.ndarray:
+    def _where(self, k: int) -> tuple[int, int]:
+        """(part, window within the part) of the source's k-th sequence."""
         if self.windows == 0:
             raise ValueError(f"source {self.name!r} is in the mixture but has no complete shards")
         epoch, position = divmod(k + self.skip, self.windows)
         part = int(np.searchsorted(self.offsets, position, side="right")) - 1
         index = position - int(self.offsets[part])
-        return self.parts[part].read(self._permutation(part, epoch)(index))
+        return part, self._permutation(part, epoch)(index)
+
+    def read(self, k: int) -> np.ndarray:
+        part, window = self._where(k)
+        return self.parts[part].read(window)
+
+    def read_with_mask(self, k: int) -> tuple[np.ndarray, np.ndarray | None]:
+        part, window = self._where(k)
+        return self.parts[part].read_with_mask(window)
 
 
 def _quota(weights: np.ndarray, total: int) -> np.ndarray:
@@ -210,6 +265,7 @@ class MixtureBatches:
     """``BatchSource`` over a manifest of pre-tokenized sources (see module docstring).
 
     ``next_batch()`` returns ``(inputs, targets)`` int64 tensors of shape (micro_batch, seq_len);
+    rows from SFT parts have ``targets == -1`` where the target token's mask is 0;
     ``state_dict()`` is a small JSON-able dict, the same on every rank. ``prefetch`` batches are
     read ahead on a background thread; the state always refers to the next batch returned.
     """
@@ -228,6 +284,8 @@ class MixtureBatches:
         self.sources = [_Source(name, [root / p for p in manifest["sources"][name]], seq_len, seed, exclude,
                                 self.skip.get(name, 0))
                         for name in self.names]
+        # Any SFT part: targets are masked per row (non-SFT rows of a mixed manifest keep every target).
+        self.sft = any(part.sft for source in self.sources for part in source.parts)
         self.phases, self.phase_starts = [], []
         for phase in manifest["phases"]:
             weights = np.array([float(phase["weights"].get(n, 0.0)) for n in self.names])
@@ -299,11 +357,25 @@ class MixtureBatches:
         source, k = self.locate(g)
         return self.sources[source].read(k)
 
+    def sequence_with_mask(self, g: int) -> tuple[np.ndarray, np.ndarray | None]:
+        """Tokens of global sequence ``g`` and its SFT mask (None for pretraining sources)."""
+        source, k = self.locate(g)
+        return self.sources[source].read_with_mask(k)
+
     def _read(self, start: int) -> tuple[torch.Tensor, torch.Tensor]:
         first = start + self.rank * self.micro_batch
-        block = torch.from_numpy(np.stack([self.sequence(g) for g in range(first, first + self.micro_batch)])
-                                 .astype(np.int64))
-        return block[:, :-1], block[:, 1:]
+        if not self.sft:
+            block = torch.from_numpy(np.stack([self.sequence(g) for g in range(first, first + self.micro_batch)])
+                                     .astype(np.int64))
+            return block[:, :-1], block[:, 1:]
+        rows = [self.sequence_with_mask(g) for g in range(first, first + self.micro_batch)]
+        block = np.stack([tokens for tokens, _ in rows]).astype(np.int64)
+        targets = block[:, 1:].copy()  # a copy: inputs must keep the masked tokens
+        for row, (_, mask) in enumerate(rows):
+            if mask is not None:
+                # targets[t] = tokens[t + 1], supervised only when token t + 1 is.
+                targets[row, mask[1:] == 0] = IGNORE_INDEX
+        return torch.from_numpy(block[:, :-1]), torch.from_numpy(targets)
 
     # ---- BatchSource ----
     def next_batch(self) -> tuple[torch.Tensor, torch.Tensor]:

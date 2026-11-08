@@ -103,9 +103,17 @@ class ContextParallel(_GroupShards):
         return _Exchange.apply(x, self, False)
 
     # Attention.
-    def window_attention(self, q, k, v, window, backend="auto"):
+    def _documents(self, starts):
+        if starts is not None and self.size > 1:
+            raise NotImplementedError("document masking is not wired for context parallelism (cp > 1)")
+
+    def window_attention(self, q, k, v, window, backend="auto", starts=None, ends=None):
         """Sliding-window causal attention of the local shard; the previous ``window - 1`` keys
-        arrive as a halo (the kernel aligns queries bottom-right over the longer keys)."""
+        arrive as a halo (the kernel aligns queries bottom-right over the longer keys).
+        ``starts``/``ends``: packed-document bounds (``kernels.document_starts``), CP=1 only."""
+        self._documents(starts)
+        if starts is not None:
+            return kernels.sliding_window_attention(q, k, v, window, backend, starts=starts, ends=ends)
         width = window - 1
         if self.size > 1 and width:
             k, v = self.halo(k, width), self.halo(v, width)
@@ -117,13 +125,15 @@ class ContextParallel(_GroupShards):
         """Full-sequence KV on every rank; gradients reduce-scatter back to the owners."""
         return (k, v) if self.size == 1 else (self.gather(k), self.gather(v))
 
-    def causal_attention(self, q, k, v, select=None, backend="auto"):
+    def causal_attention(self, q, k, v, select=None, backend="auto", starts=None, ends=None):
         """Causal attention of local queries over the gathered ``k``/``v``, balanced across ranks.
 
         ``select=(window, topk)`` also returns (B, L, topk) int32 global selection indices for
         the local queries, computed on the balanced layout from the attention's own LSE.
         """
         backend = _kernel(backend, ("fa4", "sdpa", "torch"))
+        self._documents(starts)
+        docs = {} if starts is None else dict(starts=starts, ends=ends)
         if self.size == 1:
             pieces = [(q, 0)]
         else:
@@ -134,10 +144,11 @@ class ContextParallel(_GroupShards):
         outputs, chosen = [], []
         for part, offset in pieces:
             keys, values = k[:, :offset + part.size(1)], v[:, :offset + part.size(1)]
-            out = kernels.causal_attention(part, keys, values, select is not None, backend)
+            out = kernels.causal_attention(part, keys, values, select is not None, backend, **docs)
             if select is not None:
                 out, lse = out
-                chosen.append(kernels.select_topk(part.detach(), keys.detach(), *select, lse=lse))
+                chosen.append(kernels.select_topk(part.detach(), keys.detach(), *select, lse=lse,
+                                                  starts=docs.get("starts")))
             outputs.append(out)
         y = torch.cat(outputs, 1)
         if self.size > 1:
@@ -146,11 +157,13 @@ class ContextParallel(_GroupShards):
             return y
         return y, self.exchange(torch.cat(chosen, 1), False)
 
-    def sparse_attention(self, q, k, v, selection, window, backend="auto"):
+    def sparse_attention(self, q, k, v, selection, window, backend="auto", starts=None, ends=None):
         """Local queries over the gathered KV: forced window plus ``selection`` (global indices)."""
+        self._documents(starts)
         stop = (self.rank + 1) * q.size(1)
+        docs = {} if starts is None else dict(starts=starts, ends=ends)
         return kernels.sparse_index_attention(q, k[:, :stop], v[:, :stop], selection, window,
-                                              _kernel(backend, ("triton", "torch")))
+                                              _kernel(backend, ("triton", "torch")), **docs)
 
 
 class Local(ContextParallel):

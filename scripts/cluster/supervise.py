@@ -76,20 +76,22 @@ PUSHER_BACKOFF_CAP = 1800.0
 # -- policy (unit-tested) -----------------------------------------------------------------------
 
 
-def fit_micro_batch(batch_tokens, seq_len, world, max_micro):
-    """(micro_batch, accumulation) with the global batch unchanged, largest micro-batch first."""
-    if batch_tokens % (seq_len * world):
+def fit_micro_batch(batch_tokens, seq_len, world, max_micro, cp=1):
+    """(micro_batch, accumulation) with the global batch unchanged, largest micro-batch first.
+    With context parallelism the ``cp`` ranks of a group share each sequence: world / cp readers."""
+    if world % cp or batch_tokens % (seq_len * (world // cp)):
         return None
-    per_rank = batch_tokens // (seq_len * world)
+    per_rank = batch_tokens // (seq_len * (world // cp))
     for micro in range(min(max_micro, per_rank), 0, -1):
         if per_rank % micro == 0:
             return micro, per_rank // micro
     return None
 
 
-def node_counts(batch_tokens, seq_len, gpus_per_node, max_micro, lo, hi):
+def node_counts(batch_tokens, seq_len, gpus_per_node, max_micro, lo, hi, cp=1):
     """Node counts in [lo, hi] over which the global batch splits, largest first."""
-    return [n for n in range(hi, lo - 1, -1) if fit_micro_batch(batch_tokens, seq_len, n * gpus_per_node, max_micro)]
+    return [n for n in range(hi, lo - 1, -1)
+            if fit_micro_batch(batch_tokens, seq_len, n * gpus_per_node, max_micro, cp)]
 
 
 def expand(hostlist):
@@ -397,7 +399,7 @@ class Supervisor:
         self.state_file = self.run_dir / "supervisor_job.json"
         self.lock_file, self.lock_fd = self.run_dir / "supervise.lock", None
         self.counts = node_counts(args.batch_tokens, args.seq_len, args.gpus_per_node, args.max_micro_batch,
-                                  args.min_nodes, args.nodes)
+                                  args.min_nodes, args.nodes, args.cp)
         if not self.counts:
             raise SystemExit(f"batch {args.batch_tokens} splits over none of {args.min_nodes}..{args.nodes} nodes")
         self.pusher = Pusher(self, args.pusher_cmd, args.pusher_name or f"{self.run_dir.name}-hfpush",
@@ -507,7 +509,7 @@ class Supervisor:
             raise SystemExit(f"batch {a.batch_tokens} does not split over {len(nodes)} or fewer nodes")
         nodes = nodes[:valid[0]]
         world = len(nodes) * a.gpus_per_node
-        fit = fit_micro_batch(a.batch_tokens, a.seq_len, world, a.max_micro_batch)
+        fit = fit_micro_batch(a.batch_tokens, a.seq_len, world, a.max_micro_batch, a.cp)
         if fit is None:
             raise SystemExit(f"batch {a.batch_tokens} does not split over {world} GPUs x {a.seq_len}")
         micro, accum = fit
@@ -663,6 +665,7 @@ def parse_args(argv=None):
     parser.add_argument("--batch-tokens", type=int, default=7_077_888)
     parser.add_argument("--seq-len", type=int, default=4096)
     parser.add_argument("--max-micro-batch", type=int, default=12)
+    parser.add_argument("--cp", type=int, default=1, help="context-parallel size (pass parallel.cp too)")
     parser.add_argument("--time", default="48:00:00")
     parser.add_argument("--name", default="ohara-run")
     parser.add_argument("--workdir", help="repo copy on the cluster (default: this script's repo)")

@@ -87,10 +87,12 @@ if triton is not None:
 
     @triton.jit
     def _output(R, V, A, C, CW, WC, OUT, N, L, NB: tl.constexpr, D: tl.constexpr, SIZE: tl.constexpr,
-                DIL: tl.constexpr, BT: tl.constexpr, BK: tl.constexpr):
+                DIL: tl.constexpr, BT: tl.constexpr, BK: tl.constexpr, POS, DOC: tl.constexpr):
         rows = tl.program_id(0) * BT + tl.arange(0, BT)
         live = rows < N
         pos = rows % L
+        if DOC:  # Position within the token's document: taps never cross a document start.
+            pos = tl.load(POS + rows, live, 0)
         wide = rows.to(tl.int64)[:, None]
         k = tl.program_id(1) * BK + tl.arange(0, BK)
         v = tl.load(V + wide * D + k[None, :], live[:, None], 0.).to(tl.float32)
@@ -103,10 +105,12 @@ if triton is not None:
 
     @triton.jit
     def _dz(G, V, C, CW, WC, DZ, DA, N, L, NB: tl.constexpr, NBP: tl.constexpr, D: tl.constexpr,
-            SIZE: tl.constexpr, DIL: tl.constexpr, BT: tl.constexpr, BK: tl.constexpr):
+            SIZE: tl.constexpr, DIL: tl.constexpr, BT: tl.constexpr, BK: tl.constexpr, POS, DOC: tl.constexpr):
         rows = tl.program_id(0) * BT + tl.arange(0, BT)
         live = rows < N
         pos = rows % L
+        if DOC:
+            pos = tl.load(POS + rows, live, 0)
         wide = rows.to(tl.int64)[:, None]
         branches = tl.arange(0, NBP)[None, :]
         grad_a = tl.zeros((BT, NBP), tl.float32)
@@ -124,7 +128,8 @@ if triton is not None:
 
     @triton.jit
     def _transpose(DZ, V, C, CW, WC, DVC, DC, N, L, NB: tl.constexpr, NBP: tl.constexpr, D: tl.constexpr,
-                   SIZE: tl.constexpr, DIL: tl.constexpr, BT: tl.constexpr, BK: tl.constexpr):
+                   SIZE: tl.constexpr, DIL: tl.constexpr, BT: tl.constexpr, BK: tl.constexpr, POS,
+                   DOC: tl.constexpr):
         rows = tl.program_id(0) * BT + tl.arange(0, BT)
         live = rows < N
         pos = rows % L
@@ -142,6 +147,8 @@ if triton is not None:
                     shift = (SIZE - 1 - j) * DIL
                     ok = live & (pos + shift < L)
                     target = (rows + shift).to(tl.int64)
+                    if DOC:  # The target's tap reaches back to this token only within its document.
+                        ok = ok & (tl.load(POS + target, ok, 0) >= shift)
                     dz = tl.load(DZ + target[:, None] * (NB * D) + i * D + k[None, :], ok[:, None], 0.)
                     weight = tl.load(CW + (i * D + k) * SIZE + j) * wc
                     grad_u += weight[None, :] * dz.to(tl.float32)
@@ -177,7 +184,8 @@ if triton is not None:
 
     @triton.jit
     def _param_grads(R, K, DZ, V, C, E, SKR, STAPS, N, L, chunk, NB: tl.constexpr, D: tl.constexpr,
-                     SIZE: tl.constexpr, SIZEP: tl.constexpr, DIL: tl.constexpr, BT: tl.constexpr, BK: tl.constexpr):
+                     SIZE: tl.constexpr, SIZEP: tl.constexpr, DIL: tl.constexpr, BT: tl.constexpr, BK: tl.constexpr,
+                     POS, DOC: tl.constexpr):
         # Per (column block, token split): sum_t e K R for the norm gains and the convolution taps
         # sum_t dz_t V_(t-shift) c_(t-shift); torch adds up the splits.
         k = tl.program_id(0) * BK + tl.arange(0, BK)
@@ -192,6 +200,8 @@ if triton is not None:
                 rows = start + tl.arange(0, BT)
                 live = rows < last
                 pos = rows % L
+                if DOC:
+                    pos = tl.load(POS + rows, live, 0)
                 offsets = rows.to(tl.int64)[:, None] * (NB * D) + i * D + k[None, :]
                 e = tl.load(E + rows * NB + i, live, 0.)
                 key = tl.load(K + offsets, live[:, None], 0.).to(tl.float32)
@@ -223,7 +233,8 @@ def _launch(kernel, name, rows, dim, *args, columns=False, **constants):
 
 class _NGram(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, residual, key, value, key_weight, query_weight, conv_norm_weight, conv_weight, eps, dilation):
+    def forward(ctx, residual, key, value, key_weight, query_weight, conv_norm_weight, conv_weight, eps, dilation,
+                positions=None):
         shape, (branches, dim), length = residual.shape, residual.shape[-2:], residual.size(-3)
         r = residual.reshape(-1, branches * dim)
         k, v = key.reshape(r.shape).contiguous(), value.reshape(-1, dim).contiguous()
@@ -233,12 +244,13 @@ class _NGram(torch.autograd.Function):
         wk, wq, wc = (w.float().contiguous() for w in (key_weight, query_weight, conv_norm_weight))
         cw = conv_weight.reshape(branches * dim, size).float().contiguous()
         common = dict(NB=branches, D=dim)
+        doc = dict(POS=v if positions is None else positions, DOC=positions is not None)
         _launch(_stats, "stats", rows, dim, r, k, v, wk, wq, a, c, rk, rq, dots, rows, *eps, 1 / math.sqrt(dim),
                 NBP=triton.next_power_of_2(branches), **common)
         out = torch.empty_like(r)
         _launch(_output, "output", rows, dim, r, v, a, c, cw, wc, out, rows, length, columns=True, SIZE=size,
-                DIL=dilation, **common)
-        ctx.save_for_backward(r, k, v, wk, wq, wc, cw, a, c, rk, rq, dots)
+                DIL=dilation, **common, **doc)
+        ctx.save_for_backward(r, k, v, wk, wq, wc, cw, a, c, rk, rq, dots, positions)
         ctx.shape, ctx.dims, ctx.eps = shape, (branches, dim, length, size, dilation), eps
         ctx.shapes = key.shape, value.shape
         ctx.dtypes = key.dtype, value.dtype, key_weight.dtype, query_weight.dtype, conv_norm_weight.dtype
@@ -246,11 +258,12 @@ class _NGram(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad):
-        r, k, v, wk, wq, wc, cw, a, c, rk, rq, dots = ctx.saved_tensors
+        r, k, v, wk, wq, wc, cw, a, c, rk, rq, dots, positions = ctx.saved_tensors
         branches, dim, length, size, dilation = ctx.dims
         rows = r.size(0)
         g = grad.reshape(rows, -1).to(r.dtype).contiguous()
-        common = dict(NB=branches, NBP=triton.next_power_of_2(branches), D=dim, SIZE=size, DIL=dilation)
+        doc = dict(POS=v if positions is None else positions, DOC=positions is not None)
+        common = dict(NB=branches, NBP=triton.next_power_of_2(branches), D=dim, SIZE=size, DIL=dilation, **doc)
         dz, grad_a, grad_c = torch.empty_like(r), torch.empty_like(a), torch.empty_like(c)
         _launch(_dz, "dz", rows, dim, g, v, c, cw, wc, dz, grad_a, rows, length, **common)
         grad_v_conv = torch.empty(rows, dim, device=r.device, dtype=torch.float32)
@@ -280,7 +293,7 @@ class _NGram(torch.autograd.Function):
             config["BK"] //= 2
         _param_grads[(dim // config["BK"], splits)](r, k, dz, v, c, e, partial_products, partial_taps, rows, length,
                                                     triton.cdiv(rows, splits), NB=branches, D=dim, SIZE=size,
-                                                    SIZEP=triton.next_power_of_2(size), DIL=dilation, **config)
+                                                    SIZEP=triton.next_power_of_2(size), DIL=dilation, **doc, **config)
         products, taps = partial_products.sum(0), partial_taps.sum(0)
         grad_wk, grad_wq = products * (1 + wq), products * (1 + wk)
         cw4 = cw.view(branches, dim, size)
@@ -289,16 +302,20 @@ class _NGram(torch.autograd.Function):
         key_dtype, value_dtype, *weight_dtypes = ctx.dtypes
         key_shape, value_shape = ctx.shapes
         return (grad_r.view(ctx.shape), grad_k.view(key_shape).to(key_dtype), grad_v.view(value_shape).to(value_dtype),
-                *(w.to(t) for w, t in zip((grad_wk, grad_wq, grad_wc), weight_dtypes)), grad_cw, None, None)
+                *(w.to(t) for w, t in zip((grad_wk, grad_wq, grad_wc), weight_dtypes)), grad_cw, None, None, None)
 
 
 def supported(residual):
     return triton is not None and residual.is_cuda and residual.dtype in (torch.bfloat16, torch.float16)
 
 
-def ngram_mix(residual, key, value, key_weight, query_weight, conv_norm_weight, conv_weight, eps, dilation):
+def ngram_mix(residual, key, value, key_weight, query_weight, conv_norm_weight, conv_weight, eps, dilation,
+              positions=None):
     """The n-gram block output for residual (batch, time, n, d), key (batch, time, n * d) and value
     (batch, time, d); ``eps`` = (key_norm, query_norm, conv_norm) epsilons; ``conv_weight``
-    (n * d, 1, size) with the given dilation."""
+    (n * d, 1, size) with the given dilation. ``positions`` (batch, time): each token's position
+    within its packed document; convolution taps then never reach before the document start."""
+    if positions is not None:
+        positions = positions.to(torch.int32).reshape(-1).contiguous()
     return _NGram.apply(residual, key, value, key_weight, query_weight, conv_norm_weight, conv_weight,
-                        tuple(eps), dilation)
+                        tuple(eps), dilation, positions)

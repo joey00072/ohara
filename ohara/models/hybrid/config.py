@@ -30,6 +30,9 @@ class Config:
     global_kv_heads: int = 1  # MQA, as in HySparse2.
     rotary_dim: int = 16
     rope_theta: float = 10_000.0
+    # ABF (adjusted base frequency) for context extension: > 0 = the RoPE base of the F/G/P (global) layers; the S
+    # (sliding-window) layers keep ``rope_theta``. 0 = every layer uses ``rope_theta`` (stage 1).
+    long_rope_theta: float = 0.0
     # HySparse2 runs F/G/P attention without positions (NoPE); True applies partial RoPE there too.
     global_rope: bool = False
     window: int = 128
@@ -88,6 +91,11 @@ class Config:
     optimizer_layout: str = "fused"
     # Qwen3.8 GatedNorm on each block's pre-norm: RMSNorm(u) * sigmoid(W2 SiLU(W1 RMSNorm(u))).
     gated_norm: bool = False
+    # Packed rows (SFT): every token attends only within its document, a new one starting right
+    # after each ``eos_token_id``. RoPE positions restart per document; S/F/G/P attention, the
+    # top-k selection, the n-gram convolution and MTP are all restricted (MTP predictions whose
+    # input straddles a boundary are ignored), so each document's logits equal running it alone.
+    document_mask: bool = False
 
     def __post_init__(self):
         self.ngram_layers = tuple(self.ngram_layers)

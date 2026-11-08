@@ -277,3 +277,34 @@ def test_cp_cuda_nccl(tmp_path):
     mp.spawn(_primitives, args=(2, f"file://{tmp_path / 'p'}", "cuda"), nprocs=2)
     mp.spawn(_primitives, args=(2, f"file://{tmp_path / 'b'}", "cuda", torch.bfloat16, "auto"), nprocs=2)
     mp.spawn(_model, args=(2, f"file://{tmp_path / 'm'}", "cuda"), nprocs=2)
+
+
+def test_selective_recompute_counts_routing_once():
+    """The backward replay of the MoE block must not add a second copy of the routing statistics."""
+    torch.manual_seed(0)
+    counts, samples = [], []
+    for recompute in ("none", "selective"):
+        model = HybridCED(small(quantile_balancing=True))
+        model.train()
+        tokens = torch.randint(1, 300, (2, 17))
+        out = lc.forward(model, tokens[:, :-1], tokens[:, 1:], recompute=recompute)
+        out.loss.backward()
+        experts = [m for m in model.modules() if hasattr(m, "expert_counts")]
+        counts.append([m.expert_counts.clone() for m in experts])
+        samples.append([m.qb_samples.size(0) for m in experts])
+        torch.manual_seed(0)
+    assert samples[0] == samples[1] and all(n > 0 for n in samples[0])
+    for a, b in zip(*counts):
+        assert torch.equal(a, b)
+
+
+def test_lr_scale_scales_the_whole_schedule():
+    from ohara.pretrain.config import load_config
+    from ohara.pretrain.train import lr_schedule
+
+    base = lr_schedule(load_config(overrides=["schedule.warmup_steps=10", "schedule.decay_fraction=0.25"]), 100)
+    scaled = lr_schedule(load_config(overrides=["schedule.warmup_steps=10", "schedule.decay_fraction=0.25",
+                                                "schedule.lr_scale=0.05"]), 100)
+    for step in (1, 5, 10, 50, 80, 99, 100):
+        assert math.isclose(scaled(step), 0.05 * base(step), rel_tol=1e-12, abs_tol=1e-15)
+    assert math.isclose(scaled(50), 0.05)

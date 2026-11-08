@@ -17,6 +17,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 from torch.distributed.tensor import DTensor
 
+from ohara.distributed.context_parallel import ContextParallel
 from ohara.distributed.expert_parallel import ExpertParallelExperts, RoutedExperts, solve_router_bias
 from ohara.distributed.mesh import Mesh, ParallelConfig
 from ohara.distributed.parallelize import parallelize
@@ -25,6 +26,7 @@ from ohara.models.hybrid import Config, HybridCED
 from ohara.models.qwen38.model import Experts
 from ohara.modules.quantile import update_bias
 from ohara.pretrain import checkpoint as ckpt
+from ohara.pretrain import long_context
 from ohara.pretrain.checkpoint import canonical, materialize_state
 from ohara.pretrain.config import PretrainConfig, load_config
 from ohara.pretrain.train import build_optimizer
@@ -116,11 +118,19 @@ def full(model, name, tensor, mesh):
 class Run:
     """One parallel model + optimizer, stepping on this rank's slice of a shared batch."""
 
-    def __init__(self, cfg, parallel):
+    def __init__(self, cfg, parallel, cp_forward=False):
         self.mesh = Mesh(parallel, torch.device("cpu"))
         self.run = parallelize(HybridCED, cfg, self.mesh, seed=SEED)
         self.model = self.run.model
         self.optimizer = loose_eps(build_optimizer(self.model, TRAIN, self.mesh))
+        # The trainer's stage-2 path: CP shards of each sequence through long_context.forward.
+        self.context = ContextParallel.from_mesh(self.mesh.mesh) if cp_forward else None
+
+    def forward(self, inputs, targets):
+        if self.context is None:
+            return self.run.module(inputs, targets)
+        return long_context.forward(self.run.model, self.context.shard(inputs), self.context.shard(targets),
+                                    self.context, recompute="selective")
 
     def backward(self, step, micro=1):
         """``micro`` > 1 splits this rank's sequences into accumulated micro-batches."""
@@ -132,7 +142,7 @@ class Run:
         for index in range(micro):
             rows = slice(start + index * size, start + (index + 1) * size)
             with self.run.micro_batch(index == micro - 1):
-                output = self.run.module(inputs[rows], targets[rows])
+                output = self.forward(inputs[rows], targets[rows])
                 (output.loss / micro).backward()
             loss += output.loss.detach() / micro
         self.run.finish_gradients()
@@ -159,20 +169,22 @@ class Run:
         return out
 
 
-def _parity_worker(rank, world, parallel, balancing, rendezvous, micro=1, model=None):
+def _parity_worker(rank, world, parallel, balancing, rendezvous, micro=1, model=None, cp_forward=False):
     init(rank, world, rendezvous)
     try:
         # Without balancing, the per-rank auxiliary loss is (by design) not the union's: turn it
         # off. With balancing, the solved thresholds sit exactly on some token's score, so
         # float noise flips that token's experts on later steps: compare one step only.
         cfg = tiny(quantile_balancing=balancing, router_aux_coef=0.0, **(model or {}))
-        run = Run(cfg, ParallelConfig(**parallel))
+        run = Run(cfg, ParallelConfig(**parallel), cp_forward)
         with torch.random.fork_rng():
             torch.manual_seed(SEED)
             reference = HybridCED(cfg)
         reference_optimizer = loose_eps(build_optimizer(reference, TRAIN, SINGLE))
         solo = [dist.new_group([r]) for r in range(world)][rank]
-        for step in range(1 if balancing else 2):
+        # The CP forward is exact per step (loss/gradients to ~1e-6 from identical weights), but Adam amplifies
+        # its different summation order in near-zero n-gram gradients: compare one step, like balancing.
+        for step in range(1 if balancing or cp_forward else 2):
             loss = run.backward(step, micro)
             inputs, targets = batch(step)
             expected = reference(inputs, targets)
@@ -194,9 +206,11 @@ def _parity_worker(rank, world, parallel, balancing, rendezvous, micro=1, model=
                 if isinstance(module, Experts):
                     update_bias(module, solo)
             reference_state = reference.state_dict()
+            # The CP forward sums in another order; Adam turns that noise in near-zero n-gram gradients
+            # into +-lr steps on single elements, so its updated weights compare by relative norm.
             for name, tensor in run.model.state_dict().items():
                 assert_matches(gathered(tensor), local_slice(run.model, name, reference_state[canonical(name)]),
-                               step, f"{parallel} step {step} {name}")
+                               max(step, int(cp_forward)), f"{parallel} step {step} {name}")
         assert all(m.router_bias.abs().sum() > 0 for m in run.run.moe) == balancing
     finally:
         dist.destroy_process_group()
@@ -225,6 +239,16 @@ def test_strategy_matches_single_process(tmp_path, strategy):
     # Accumulation: FSDP keeping weights unsharded across micro-batches; DDP with replicated experts.
     micro = 2 if strategy in ("fsdp_full_unshard", "fsdp_step", "ddp") else 1
     mp.spawn(_parity_worker, args=(world, parallel, False, f"file://{tmp_path / 'pg'}", micro, *model), nprocs=world)
+
+
+@pytest.mark.parametrize("parallel", [{"cp": 2}, {"dp_shard": 2, "cp": 2}])
+def test_cp_forward_matches_single_process(tmp_path, parallel):
+    """Stage 2 (``context.forward=cp``): each CP rank runs ``long_context.forward`` with selective
+    recompute on its shard; loss, gradients, norm and updated weights match one process."""
+    world = parallel.get("dp_shard", 1) * parallel["cp"]
+    parallel = parallel | {"dense": "fsdp", "experts": "fsdp", "fsdp_impl": "step"}
+    mp.spawn(_parity_worker, args=(world, parallel, False, f"file://{tmp_path / 'pg'}", 1, {"mtp_steps": 0}, True),
+             nprocs=world)
 
 
 def test_quantile_balancing_matches_single_process(tmp_path):

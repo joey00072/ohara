@@ -20,6 +20,7 @@ from pathlib import Path
 
 import torch
 import torch.distributed as dist
+from torch.distributed.tensor import DTensor
 from torch.profiler import record_function
 
 from ohara.distributed.expert_parallel import solve_router_bias
@@ -32,6 +33,7 @@ from ohara.optim import build_muon_adamw
 from ohara.scaling import WarmupStableDecayScheduler
 
 from . import checkpoint as ckpt
+from . import long_context
 from .config import PretrainConfig
 from .loader import make_loader
 from .resilience import HealthStop, Preempted, Resilience
@@ -85,20 +87,65 @@ def build_optimizer(model, cfg: PretrainConfig, mesh):
             optimizer.add_param_group({**{k: v for k, v in group.items() if k != "params"},
                                        "name": "ngram", "params": tables, "weight_decay": o.ngram_weight_decay})
             break
+    s = getattr(cfg, "schedule", None)
+    if s is not None and getattr(s, "ngram_lr_scale", None) is not None:
+        # The schedule multiplies every group by lr_scale; the n-gram tables end at ngram_lr_scale.
+        for group in optimizer.param_groups:
+            if group["name"] == "ngram":
+                group["lr"] = group["initial_lr"] = group["initial_lr"] * s.ngram_lr_scale / s.lr_scale
     return optimizer
+
+
+class ScheduleSlice:
+    """This run's steps as a slice of a longer global schedule (``schedule.global_total_steps``):
+    local iteration ``i`` (1-based, as the WSD scheduler) is global position
+    ``step_offset + i * ratio`` with ``ratio = batch_tokens / global_step_tokens``."""
+
+    def __init__(self, schedule, offset, ratio):
+        self.schedule, self.offset, self.ratio = schedule, float(offset), float(ratio)
+        self.max_iters = schedule.max_iters
+
+    def __call__(self, iteration):
+        return self.schedule(min(self.offset + iteration * self.ratio, float(self.max_iters)))
+
+
+def _slice(cfg):
+    """(global total steps, offset, local-to-global step ratio), or None for a whole-run schedule."""
+    s = cfg.schedule
+    if getattr(s, "global_total_steps", 0) <= 0:
+        return None
+    ratio = cfg.batch.batch_tokens / (s.global_step_tokens or cfg.batch.batch_tokens)
+    return s.global_total_steps, s.step_offset, ratio
 
 
 def lr_schedule(cfg: PretrainConfig, total_steps):
     """Multiplier on every group's initial rate: linear warmup, constant, then decay."""
     s = cfg.schedule
-    return WarmupStableDecayScheduler(learning_rate=1.0, max_iters=total_steps, warmup_iters=s.warmup_steps,
-                                      warmdown_ratio=s.decay_fraction, final_lr_fraction=s.final_lr_fraction,
-                                      decay_shape=s.decay_shape)
+    sliced = _slice(cfg)
+    wsd = WarmupStableDecayScheduler(learning_rate=getattr(s, "lr_scale", 1.0),
+                                     max_iters=sliced[0] if sliced else total_steps, warmup_iters=s.warmup_steps,
+                                     warmdown_ratio=s.decay_fraction, final_lr_fraction=s.final_lr_fraction,
+                                     decay_shape=s.decay_shape)
+    if sliced is None:
+        return wsd
+    total, offset, ratio = sliced
+    end = offset + total_steps * ratio
+    if offset < 0 or end > total + 1:
+        raise ValueError(f"schedule slice [{offset}, {end:.1f}] global steps is outside the global schedule "
+                         f"of {total} steps (schedule.step_offset / global_total_steps / batch.total_tokens)")
+    return ScheduleSlice(wsd, offset, ratio)
 
 
 def decay_start(cfg: PretrainConfig, total_steps):
-    """Optimizer steps completed when the decay begins (the 'pre-decay' branch point)."""
-    return total_steps - round(cfg.schedule.decay_fraction * total_steps)
+    """Optimizer steps (of this run) completed when the decay begins (the 'pre-decay' branch point).
+    For a slice of a global schedule it can be <= 0 (the decay began in an earlier run) or past
+    the end of this run."""
+    sliced = _slice(cfg)
+    if sliced is None:
+        return total_steps - round(cfg.schedule.decay_fraction * total_steps)
+    total, offset, ratio = sliced
+    start = total - round(cfg.schedule.decay_fraction * total)
+    return math.ceil((start - offset) / ratio - 1e-9)
 
 
 def set_learning_rates(optimizer, multiplier, momentum=None):
@@ -113,6 +160,57 @@ def muon_momentum(o, step):
     if o.momentum_warmup_steps <= 0:
         return o.momentum
     return o.momentum_start + (o.momentum - o.momentum_start) * min(1.0, step / o.momentum_warmup_steps)
+
+
+# -- SFT ------------------------------------------------------------------------------------
+
+
+def micro_loss(output, accum, weight=None):
+    """What one micro-batch backpropagates. Pretraining: its mean loss / accum. SFT (``weight``
+    from ``Trainer.sft_weights``): its cross-entropy summed over the step's supervised tokens,
+    while the auxiliary (router, MTP) losses keep their per-micro-batch mean / accum."""
+    if weight is None:
+        return output.loss / accum
+    return (output.loss - output.auxiliary_loss) * weight + output.auxiliary_loss / accum
+
+
+@torch.no_grad()
+def init_special_rows(model, ids, trained_rows, noise=0.1, seed=0):
+    """Embedding and LM-head rows of ``ids`` (chat tokens pretraining never trained) := the mean of
+    the first ``trained_rows`` rows + N(0, (noise x per-dimension std)^2), on any layout.
+
+    Collective on DTensor parameters (FSDP2 / step-sharded masters, TP): every rank gathers the
+    full table once, computes the same rows (CPU-seeded noise) and writes its own shard. Plain
+    (replicated) parameters are written in place. Returns the row norms before and after."""
+    out, generator = {}, torch.Generator().manual_seed(seed)
+    index = list(ids)
+    for name, module in (("embedding", model.embedding), ("lm_head", model.lm_head)):
+        if isinstance(module, RowShardedEmbedding):
+            raise NotImplementedError("special-token init on a row-sharded token embedding")
+        param = module.weight
+        sharded = isinstance(param, DTensor)
+        table = param.full_tensor() if sharded else param.data
+        trained = table[:trained_rows].float()
+        mean, std = trained.mean(0), trained.std(0)
+        draw = torch.randn(len(index), table.size(1), generator=generator, dtype=torch.float32)
+        rows = mean + draw.to(table.device) * (noise * std)
+        positions = torch.tensor(index, device=table.device)
+        before = table[positions].float().norm(dim=-1)
+        if sharded:
+            from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
+
+            table = table.clone()
+            table[positions] = rows.to(table.dtype)
+            shape, offset = compute_local_shape_and_global_offset(param.shape, param.device_mesh, param.placements)
+            local = param.to_local()
+            local.copy_(table[tuple(slice(o, o + n) for o, n in zip(offset, shape))])
+        else:
+            param.data[positions] = rows.to(param.dtype)
+        after = rows.to(table.dtype).float().norm(dim=-1)
+        out[name] = {"trained_row_norm_mean": round(float(trained.norm(dim=-1).mean()), 5),
+                     "before": [round(float(v), 5) for v in before], "after": [round(float(v), 5) for v in after]}
+        del table, trained
+    return out
 
 
 # -- planning ---------------------------------------------------------------------------------
@@ -241,22 +339,42 @@ class Trainer:
         self.groups = {g["name"]: g["params"] for g in self.optimizer.param_groups}
         self.schedule = lr_schedule(cfg, self.info["total_steps"])
         self.loader = make_loader(model_cfg, cfg, mesh)
-        self.validator = None
+        self.validator, self.extra_validators = None, []
         if cfg.eval.source and cfg.eval.every > 0:
             from .validation import Validator
 
-            self.validator = Validator(cfg.eval, model_cfg, mesh, cfg.batch.seq_len)
+            seq_len = cfg.eval.seq_len or cfg.batch.seq_len
+            self.validator = Validator(cfg.eval, model_cfg, mesh, seq_len)
+            self.extra_validators = [Validator(cfg.eval, model_cfg, mesh, int(n), table=self.validator.bytes.cpu(),
+                                               prefix=f"val@{int(n)}")
+                                     for n in cfg.eval.extra_seq_lens if int(n) != seq_len]
         self.bench = None
         bench = getattr(cfg, "bench", None)
         if bench is not None and bench.enabled:
             from .bench_eval import BenchEval
 
             self.bench = BenchEval(bench, mesh, cfg.batch.seq_len)  # never raises for missing data
-        self.context = None
-        if mesh.cp > 1:
+        # Long context (stage 2): the CP forward of ohara.pretrain.long_context replaces the model's own.
+        long = getattr(cfg, "context", None)
+        mode = long.forward if long is not None else "model"
+        if mode == "auto":
+            mode = "cp" if mesh.cp > 1 else "model"
+        if mode not in ("model", "cp"):
+            raise ValueError(f"context.forward must be auto, model or cp, got {mode!r}")
+        if mesh.cp > 1 and mode != "cp":
+            raise ValueError("parallel.cp > 1 needs context.forward=cp (HybridCED.forward has no CP path)")
+        if mode == "cp" and cfg.runtime.cuda_graphs:
+            raise ValueError("context.forward=cp does not run the per-block CUDA graphs; set runtime.cuda_graphs=false")
+        self.cp_forward, self.context, self.scaling = mode == "cp", None, None
+        sft = getattr(cfg, "sft", None)
+        self.sft_loss = bool(sft is not None and sft.enabled)
+        if self.cp_forward:
             from ohara.distributed.context_parallel import ContextParallel
+            from ohara.kernels.rope import YaRN
 
-            self.context = ContextParallel.from_mesh(mesh.mesh)
+            self.context = ContextParallel.from_mesh(mesh.mesh)  # Local() at cp = 1
+            if long.yarn_factor > 0:
+                self.scaling = YaRN(factor=long.yarn_factor, original_length=long.original_length)
         c = cfg.checkpoint
         self.checkpointer = ckpt.Checkpointer(
             c.dir, self.model, self.optimizer, mesh, keep_last=c.keep_last, async_save=c.async_save,
@@ -307,6 +425,10 @@ class Trainer:
         self.resilience.restored(0, time.time() - start, path=str(path), from_world=meta["world"])
         self.event("init_from", {"path": str(path), "source_step": meta["step"],
                                  "source_tokens": meta["tokens"], "from_world": meta["world"]})
+        sft = getattr(self.cfg, "sft", None)
+        if sft is not None and sft.init_special_tokens:
+            norms = init_special_rows(self.model, sft.special_token_ids, sft.trained_rows, sft.noise, sft.seed)
+            self.event("init_special_tokens", {"ids": list(sft.special_token_ids), **norms})
 
     def load(self, path):
         start = time.time()
@@ -362,8 +484,13 @@ class Trainer:
         multiplier = self.schedule(self.step + 1)
         set_learning_rates(self.optimizer, multiplier, muon_momentum(cfg.optim, self.step))
         stats = torch.zeros(2, device=mesh.device)
+        weights = supervised = None
+        if self.sft_loss:
+            # Every micro-batch first: the loss is a mean over the supervised tokens of the whole step.
+            batches = [self.loader.next_batch() for _ in range(accum)]
+            weights, supervised = self.sft_weights([targets for _, targets in batches])
         for micro in range(accum):
-            inputs, targets = self.loader.next_batch()
+            inputs, targets = batches[micro] if self.sft_loss else self.loader.next_batch()
             if mesh.device.type == "cuda":  # pageable copies would sync the host
                 inputs, targets = inputs.pin_memory(), targets.pin_memory()
             inputs = inputs.to(mesh.device, non_blocking=True)
@@ -371,24 +498,28 @@ class Trainer:
             if self.context is not None:
                 inputs, targets = self.context.shard(inputs), self.context.shard(targets)
             timer.mark("data")
-            kwargs = {"loss_chunk_size": cfg.runtime.loss_chunk_size}
-            if self.context is not None:
-                kwargs["context"] = self.context  # needs HybridCED.forward(context=) (W2)
             # Sparse-attention plans are cached per selection tensor: never keep them past a micro-batch.
             attention_kernels.clear_plans()
             with run.micro_batch(micro == accum - 1), self.autocast:
                 with record_function(f"forward{micro}"):
-                    output = run.module(inputs, targets, **kwargs)
+                    if self.cp_forward:
+                        output = long_context.forward(run.model, inputs, targets, self.context, self.scaling,
+                                                      recompute=cfg.context.recompute, offload=cfg.context.offload,
+                                                      loss_chunk_size=cfg.runtime.loss_chunk_size)
+                    else:
+                        output = run.module(inputs, targets, loss_chunk_size=cfg.runtime.loss_chunk_size)
+                total = micro_loss(output, accum, None if weights is None else weights[micro])
                 with record_function(f"backward{micro}"):
-                    (output.loss / accum).backward()
-            stats += torch.stack([output.loss.detach().float(), output.auxiliary_loss.detach().float()])
+                    total.backward()
+            reported = output.loss.detach() if weights is None else total.detach() * accum
+            stats += torch.stack([reported.float(), output.auxiliary_loss.detach().float()])
             timer.mark("forward_backward")
         run.finish_gradients()
         timer.mark("grad_sync")
         # Needs only this step's routing samples: launched before the host sync below, its CPU
         # time overlaps the GPU's backward tail.
         with record_function("balance"):
-            solve_router_bias(run.moe, mesh.data_group)
+            bias_stats = self._router_bias_step(run, mesh)
         timer.mark("balance")
         with record_function("clip"):
             norm = clip_grad_norm_(self.model, cfg.optim.grad_clip, mesh.world_group)
@@ -397,7 +528,8 @@ class Trainer:
         if mesh.dims.data > 1:
             dist.all_reduce(stats, group=mesh.data_group)
             stats /= mesh.dims.data
-        loss, auxiliary, grad_norm = torch.cat([stats, norm[None]]).tolist()  # one host sync per step
+        extra = [supervised.reshape(1).float()] if supervised is not None else []
+        loss, auxiliary, grad_norm, *extra = torch.cat([stats, norm[None].float(), *extra]).tolist()  # one host sync
         events = self.health.check(self.step + 1, {"loss": loss, "grad_norm": grad_norm}) if self.health else []
         skip = not math.isfinite(grad_norm) or any(e.action == Action.SKIP_STEP for e in events)
         clip = cfg.optim.grad_clip
@@ -412,7 +544,52 @@ class Trainer:
         timer.mark("optimizer")
         self.step += 1
         self.tokens += cfg.batch.batch_tokens
-        return {"loss": loss, "aux_loss": auxiliary, "grad_norm": grad_norm, "lr": multiplier}, events
+        metrics = {"loss": loss, "aux_loss": auxiliary, "grad_norm": grad_norm, "lr": multiplier, **bias_stats}
+        if extra:
+            metrics |= {"train/supervised_frac": extra[0] / cfg.batch.batch_tokens, "train/supervised_tokens": extra[0]}
+        return metrics, events
+
+    def _router_bias_step(self, run, mesh):
+        """The quantile-balancing bias solve (``solve_router_bias``), or with ``runtime.router_bias_update=False``
+        only dropping the step's samples. ``runtime.log_bias_update``: ``bias/delta/L<i>`` (L2 norm of this step's
+        bias change) and ``bias/agree/L<i>`` (fraction of experts whose change has the sign of the previous one)."""
+        runtime = self.cfg.runtime
+        modules = [m for m in run.moe if getattr(m, "quantile_balancing", False)]
+        if not getattr(runtime, "router_bias_update", True):
+            for m in modules:
+                m.reset_qb_stats()
+            return {}
+        log = getattr(runtime, "log_bias_update", False)
+        before = [m.router_bias.detach().clone() for m in modules] if log else None
+        solve_router_bias(run.moe, mesh.data_group)
+        if not log:
+            return {}
+        out, previous = {}, getattr(self, "_bias_deltas", None)
+        deltas = [m.router_bias.detach() - b for m, b in zip(modules, before)]
+        for i, d in enumerate(deltas):
+            out[f"bias/delta/L{i}"] = d.float().norm().item()
+            if previous is not None:
+                out[f"bias/agree/L{i}"] = ((d * previous[i]) > 0).float().mean().item()
+        self._bias_deltas = deltas
+        return out
+
+    def sft_weights(self, targets):
+        """Per-micro-batch weights on the mean cross-entropy so that, after the data-parallel gradient
+        mean, the step's loss is the mean over every supervised token of the global batch.
+
+        ``targets``: this rank's full (unsharded) target rows of each micro-batch. With n_m supervised
+        targets in micro-batch m, N in the global batch and B sequence readers, rank r backpropagates
+        ``ce_m * n_m * B / N``. The model path's ``ce_m`` is the mean over n_m tokens, so the gradient
+        mean over B ranks is sum(CE) / N. The CP path's ``ce_m`` on each of the cp ranks of a reader is
+        ``local_sum * cp / n_m`` and the mean runs over B x cp ranks: the same sum(CE) / N. Returns
+        (weights on this device, N as a 0-d tensor); one all-reduce, no host sync."""
+        mesh = self.mesh
+        counts = torch.stack([(t != -1).sum() for t in targets]).to(mesh.device, torch.float32)
+        total = counts.sum()
+        if mesh.dims.data > 1:
+            dist.all_reduce(total, group=mesh.data_group)  # each CP rank of a reader counts its rows once more
+        supervised = total / mesh.dims.cp
+        return counts * mesh.dims.batch / supervised.clamp_min(1.0), supervised
 
     def handle(self, events):
         for event in events:
@@ -468,6 +645,8 @@ class Trainer:
             if self.validator is not None and self.step % cfg.eval.every == 0:
                 start = time.perf_counter()
                 values = self.validator.run(self.run, self.autocast, cfg.runtime.loss_chunk_size)
+                for extra in self.extra_validators:
+                    values.update(extra.run(self.run, self.autocast, cfg.runtime.loss_chunk_size))
                 values["time/eval_s"] = time.perf_counter() - start
                 self.monitor.log_step(self.step, values)
                 self.event("eval", {"step": self.step, "loss": values["val/loss"], "bpb": values["val/bpb"],

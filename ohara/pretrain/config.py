@@ -13,6 +13,7 @@ YAML mirrors the sections below (unknown keys are errors)::
 from __future__ import annotations
 
 import ast
+import copy
 import dataclasses
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -83,6 +84,20 @@ class ScheduleSection:
     decay_fraction: float = 0.3  # W7: 30% beats 20% by 0.002 bpb
     decay_shape: str = "1-sqrt"
     final_lr_fraction: float = 0.0
+    # Peak multiplier on every group's rate (Muon and AdamW alike): stage-2 continued pretraining
+    # re-warms to a small fraction of the stage-1 peak (docs/pretrain/stage2.md).
+    lr_scale: float = 1.0
+    # The n-gram tables' multiplier (relative to their stage-1 rate) when it should differ from
+    # ``lr_scale``; None = ``lr_scale``. SFT runs them at 0.05x while everything else is at 0.1x.
+    ngram_lr_scale: float | None = None
+    # A run that is one slice of a longer schedule (SFT S1 -> S2: one warmup, one decay across
+    # both runs). ``global_total_steps`` > 0 is the whole schedule's length in global steps of
+    # ``global_step_tokens`` tokens (0 = this run's batch.batch_tokens); this run starts after
+    # ``step_offset`` global steps and each of its steps advances batch_tokens / global_step_tokens
+    # global steps. warmup_steps and decay_fraction then refer to the global schedule.
+    global_total_steps: int = 0
+    step_offset: float = 0.0
+    global_step_tokens: int = 0
 
 
 @dataclass
@@ -90,6 +105,40 @@ class DataSection:
     source: str = "synthetic"  # "synthetic", a token-bin file, or a W4 mixture manifest (.json/.yaml)
     seed: int = 0
     prefetch: int = 8  # mixture batches read ahead (absorbs NFS stalls; ~2 MB each at mb 8)
+
+
+@dataclass
+class ContextSection:
+    """Long-context training (stage 2; ohara.pretrain.long_context). ``forward="cp"`` runs
+    ``long_context.forward`` (context parallelism over ``parallel.cp``, selective recompute, optional
+    Grace offload) instead of the model's own forward; ``auto`` picks it when ``parallel.cp > 1``.
+    ``yarn_factor`` > 0 applies YaRN to the F/G/P layers (CP path only); 0 keeps the stage-1 RoPE."""
+
+    forward: str = "auto"  # auto | model | cp
+    recompute: str = "selective"  # none | selective (cp forward only)
+    offload: bool = False  # layer inputs to pinned host memory between forward and backward
+    yarn_factor: float = 0.0
+    original_length: int = 4096
+
+
+@dataclass
+class SFTSection:
+    """Supervised fine-tuning (docs/posttraining_research/opus_sft_recipe.md §3, §7).
+
+    ``enabled``: the loss is the mean over every supervised token of the global batch (SFT
+    shards mask targets with -1, ohara.pretrain.data), not the mean of per-micro-batch means;
+    auxiliary losses (router, MTP) keep their per-micro-batch scaling. Also logs
+    ``train/supervised_frac``. ``init_special_tokens``: right after ``checkpoint.init_from`` (never on
+    resume), the embedding and LM-head rows of ``special_token_ids`` are set to the mean of the
+    first ``trained_rows`` rows plus N(0, (``noise`` x per-dimension std)^2) noise."""
+
+    enabled: bool = False
+    init_special_tokens: bool = False
+    # Qwen3 <|im_start|> <|im_end|> <tool_call> </tool_call> <tool_response> </tool_response> <think> </think>
+    special_token_ids: tuple = (151644, 151645, 151657, 151658, 151665, 151666, 151667, 151668)
+    trained_rows: int = 151643  # ids below <|endoftext|>: the rows pretraining actually trained
+    noise: float = 0.1
+    seed: int = 0
 
 
 @dataclass
@@ -102,6 +151,10 @@ class EvalSection:
     micro_batch: int = 2
     sources: tuple = ()  # subset of the manifest's sources; empty = all
     tokenizer: str = "Qwen/Qwen3-0.6B"  # for bytes per token
+    # Sequence length of ``val/*`` (0 = batch.seq_len). A run at another length keeps its curve comparable with
+    # earlier runs by validating at theirs (plan-v2 S2 trains at 8k; stage 1 and mid1 validated at 4096).
+    seq_len: int = 0
+    extra_seq_lens: tuple = ()  # also logged as ``val@<len>/*`` (e.g. (8192,)): cheap, a few seconds each
 
 
 @dataclass
@@ -161,6 +214,10 @@ class RuntimeSection:
     memory_snapshot: str = ""  # debug: record CUDA allocations, dump <dir>/rank<r>.pickle at exit or error
     profile_step: int = 0  # > 0: torch.profiler traces (every rank) of steps [profile_step, +profile_steps)
     profile_steps: int = 1
+    # Debug (long-context routing, INCIDENTS P29): False = keep the loaded router_bias (samples are dropped, no solve);
+    # log_bias_update = per-layer |delta bias| and sign agreement of consecutive deltas as ``bias/*`` metrics.
+    router_bias_update: bool = True
+    log_bias_update: bool = False
 
 
 @dataclass
@@ -201,6 +258,41 @@ PRESETS = {
     "single_gpu": {"parallel": {"dense": "replicate"}, "runtime": {"compile": "model"}},
 }
 
+# SFT of Ohara-D28-A1B from the context-extension checkpoint (docs/posttraining_research/opus_sft_recipe.md
+# §3.4): the stage-1 parameter groups at 0.1x their stage-1 peak (Muon 3e-4, unembedding 5.24e-4,
+# embedding 1.96e-2, adam matrices 2.62e-4, norms/scalars 5e-4 at d28), n-gram tables at 0.05x (9.82e-3,
+# no weight decay), 150-step warmup, constant, linear decay to 0 over the last 30% of the global
+# (S1 + S2) schedule; grad clip 0.5, Muon momentum 0.95 (no momentum warmup), z-loss 1e-4, router aux
+# 1e-3, quantile balancing, MTP 0.1 (final_v2 has no MTP), BF16 head, in-trainer evals off.
+# Not set here: data, batch, checkpoint.init_from, schedule.global_total_steps/step_offset and
+# model.overrides.document_mask=true (all from the launch command, scripts/sft/runs/).
+SFT_RECIPE = {
+    "optim": {"matrix_lr": 3e-3, "embedding_lr": 0.3, "unembedding_lr": 0.008, "adam_matrix_lr": 0.004,
+              "adam_matrix_weight_decay": 0.025, "scalar_lr": 0.5, "weight_decay": 0.1, "ngram_weight_decay": 0.0,
+              "muon_update_scale": "moonlight", "momentum": 0.95, "momentum_start": 0.95,
+              "momentum_warmup_steps": 0, "grad_clip": 0.5},
+    "schedule": {"lr_scale": 0.1, "ngram_lr_scale": 0.05, "warmup_steps": 150, "decay_fraction": 0.3,
+                 "decay_shape": "linear", "final_lr_fraction": 0.0},
+    "sft": {"enabled": True, "init_special_tokens": True},
+    "runtime": {"precision": "bf16"},
+    "eval": {"source": ""},
+    "bench": {"enabled": False},
+}
+_SFT_MODEL = {"optimizer_layout": "qwen", "gated_norm": True, "z_loss": 1e-4, "router_aux_coef": 1e-3,
+              "quantile_balancing": True, "mtp_loss_coef": 0.1, "eos_token_id": 151643}
+# S1 (32k rows): the model's own forward with per-block CUDA graphs, as ctx32k.
+PRESETS["sft_s1"] = SFT_RECIPE | {
+    "parallel": FSDP_FULL, "runtime": {"precision": "bf16", "cuda_graphs": True}, "batch": {"micro_batch": 1},
+    "model": {"overrides": _SFT_MODEL | {"fused_norm_rope": True}}, "context": {"forward": "model"}}
+# S2 (128k rows): long_context.forward at cp=1 (the document mask's CP path), selective recompute with
+# the layer inputs offloaded to host memory, eager (scripts/sft/runs/sft_s2/launch_command.sh). It starts
+# from S1's final checkpoint, whose special-token rows are already trained: no re-initialisation.
+PRESETS["sft_s2"] = SFT_RECIPE | {
+    "sft": {"enabled": True, "init_special_tokens": False},
+    "parallel": FSDP_FULL | {"cp": 1}, "runtime": {"precision": "bf16", "compile": "none", "cuda_graphs": False},
+    "batch": {"micro_batch": 1}, "model": {"overrides": _SFT_MODEL},
+    "context": {"forward": "cp", "recompute": "selective", "offload": True}}
+
 
 @dataclass
 class PretrainConfig:
@@ -210,6 +302,8 @@ class PretrainConfig:
     optim: OptimSection = field(default_factory=OptimSection)
     schedule: ScheduleSection = field(default_factory=ScheduleSection)
     data: DataSection = field(default_factory=DataSection)
+    context: ContextSection = field(default_factory=ContextSection)
+    sft: SFTSection = field(default_factory=SFTSection)
     checkpoint: CheckpointSection = field(default_factory=CheckpointSection)
     eval: EvalSection = field(default_factory=EvalSection)
     bench: BenchSection = field(default_factory=BenchSection)
@@ -289,6 +383,6 @@ def _merge(base, extra):
 
 def load_config(path=None, overrides=(), preset=None):
     """``PRESETS[preset]``, then the YAML, then ``key=value`` overrides."""
-    values = PRESETS[preset] if preset else {}
+    values = copy.deepcopy(PRESETS[preset]) if preset else {}  # overrides must not edit PRESETS in place
     values = _merge(values, yaml.safe_load(Path(path).read_text()) or {} if path else {})
     return _build(PretrainConfig, apply_overrides(values, overrides))

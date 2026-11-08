@@ -254,6 +254,13 @@ def test_fit_micro_batch_keeps_the_global_batch():
     assert sv.fit_micro_batch(8_257_536, 4096, 36, 8) == (8, 7)
     assert sv.fit_micro_batch(8_257_536, 4096, 32, 8) == (7, 9)  # 8 nodes: same batch, same schedule
     assert sv.fit_micro_batch(8_388_608, 4096, 32, 8) == (8, 8)
+    # Context parallelism: 4 ranks share each 256k sequence, so 64 GPUs are 16 sequence readers.
+    assert sv.fit_micro_batch(12_582_912, 262_144, 64, 1, cp=4) == (1, 3)
+    assert sv.fit_micro_batch(12_582_912, 262_144, 48, 1, cp=4) == (1, 4)
+    assert sv.fit_micro_batch(12_582_912, 262_144, 64, 1) is None
+    assert sv.fit_micro_batch(12_582_912, 262_144, 30, 1, cp=4) is None  # world not a multiple of cp
+    assert sv.node_counts(12_582_912, 262_144, 4, 1, 8, 16, cp=4) == [16, 12, 8]
+    assert sv.node_counts(12_582_912, 32_768, 4, 1, 8, 16) == [16, 12, 8]
     assert sv.fit_micro_batch(8_388_608, 4096, 36, 8) is None
 
 

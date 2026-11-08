@@ -340,8 +340,12 @@ def watch(run_dir, job, *, poll=30.0, min_s=300.0, factor=20.0, startup_s=2700.0
     started = clock()
     kill = kill or (lambda: subprocess.run(["scancel", "--signal=KILL", "--full", str(job)], check=False))
     strikes = 0  # consecutive stale polls: one failed NFS read (file mid-replace) must not kill the run
+    last = {}  # rank -> last beat read: a failed read keeps the previous one (S2 P7: with 64 ranks under NFS
+    # load some rank's file was mid-replace on three polls in a row, so "missing" ranks killed a healthy run)
     while until is None or not until():
-        beats = read_heartbeats(directory)
+        for b in read_heartbeats(directory):
+            last[b.get("rank")] = b
+        beats = list(last.values())
         if beats and all(b.get("phase") == "exit" for b in beats) and len(beats) >= beats[0].get("world", 1):
             return None
         now = clock()

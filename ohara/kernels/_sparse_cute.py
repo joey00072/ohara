@@ -79,7 +79,8 @@ class _Plan:
         self.count = torch.empty_like(mode)
         _sparse_plan[(blocks,)](indices.int().contiguous(), self.keys, self.bits, mode, self.count,
                                 length, keys, window, self.nblk, NI=slots, BQ=self.bq,
-                                NS=triton.next_power_of_2(self.capacity), RATIO4=0, NW=window)
+                                NS=triton.next_power_of_2(self.capacity), RATIO4=0, NW=window,
+                                S=self.keys, DOC=False)
         self.bits = torch.nn.functional.pad(self.bits, (0, triton.cdiv(self.capacity, 256) * 256 - self.capacity))
         block_batch = torch.arange(blocks, device=indices.device, dtype=torch.int32) // self.nblk
         self.pages = (self.keys + block_batch[:, None] * keys).clamp_min_(0)

@@ -63,6 +63,39 @@ def indices_mask(indices, window, keys=None):
     return ((distance >= 0) & (distance < window)) | (hit[..., :keys] & (distance >= window))
 
 
+def document_starts(tokens, eos_token_id):
+    """(B, T) int32 index of the first token of each token's document: a new document starts
+    right after every ``eos_token_id`` (``ohara.pretrain.data.document_positions``'s rule)."""
+    index = torch.arange(tokens.size(1), device=tokens.device, dtype=torch.int32).expand_as(tokens)
+    starts = torch.zeros_like(index)
+    starts[:, 1:] = torch.where(tokens[:, :-1] == eos_token_id, index[:, 1:], 0)
+    return starts.cummax(1).values.contiguous()
+
+
+def document_ends(starts):
+    """(B, T) int32 index of the last token of each token's document, from ``document_starts``."""
+    index = torch.arange(starts.size(1), device=starts.device, dtype=starts.dtype).expand_as(starts).contiguous()
+    return (torch.searchsorted(starts.contiguous(), index, right=True, out_int32=True) - 1).contiguous()
+
+
+def document_mask(starts, keys=None):
+    """(B, Lq, Lk) bool mask, True where key j lies in query p's document or after its start
+    (combine with a causal/window mask). ``starts`` are key indices; Lk == Lq by default."""
+    keys = starts.size(1) if keys is None else keys
+    return torch.arange(keys, device=starts.device)[None, None, :] >= starts[:, :, None]
+
+
+def _documents(q, k, starts, ends):
+    """Validate document bounds for (q, k): int32 contiguous (B, Lq), ``ends`` derived if missing."""
+    if starts is None:
+        return None, None
+    if k.size(1) != q.size(1) or starts.shape != q.shape[:2]:
+        raise ValueError("document masking needs Lk == Lq and starts of shape (B, Lq)")
+    starts = starts.to(torch.int32).contiguous()
+    ends = document_ends(starts) if ends is None else ends.to(torch.int32).contiguous()
+    return starts, ends
+
+
 def _use_triton(q, backend):
     if backend == "torch" or (backend == "auto" and not q.is_cuda):
         return False
@@ -75,10 +108,11 @@ if triton is not None:
     LOG2E = tl.constexpr(1.4426950408889634)
 
     @triton.jit
-    def _window_fwd(Q, K, V, O, L, TQ, TK, W, scale,
+    def _window_fwd(Q, K, V, O, L, S, TQ, TK, W, scale,
                     H: tl.constexpr, HK: tl.constexpr, G: tl.constexpr, D: tl.constexpr,
-                    BM: tl.constexpr, BN: tl.constexpr, STORE_O: tl.constexpr):
-        """Rows are (query, head-in-group) pairs of one KV head; keys j with 0 <= p - j < W."""
+                    BM: tl.constexpr, BN: tl.constexpr, STORE_O: tl.constexpr, DOC: tl.constexpr):
+        """Rows are (query, head-in-group) pairs of one KV head; keys j with 0 <= p - j < W.
+        DOC: also j >= S[b, query] (the query's document start), skipping blocks before it."""
         pid, bh = tl.program_id(0), tl.program_id(1)
         b, hk = (bh // HK).to(tl.int64), bh % HK
         shift = TK - TQ
@@ -90,6 +124,9 @@ if triton is not None:
         q = tl.load(Q + head_row[:, None] * D + d[None, :], live[:, None], 0.)
         last = tl.minimum((pid * BM + BM - 1) // G, TQ - 1) + shift
         lo = tl.maximum((pid * BM) // G + shift - W + 1, 0)
+        if DOC:
+            first = tl.load(S + b * TQ + t, live, TK)
+            lo = tl.maximum(lo, tl.min(first, 0))
         m = tl.full((BM,), -float("inf"), tl.float32)
         s_sum = tl.zeros((BM,), tl.float32)
         acc = tl.zeros((BM, D), tl.float32)
@@ -99,7 +136,10 @@ if triton is not None:
             k = tl.load(K + koff[:, None] + d[None, :], (n <= last)[:, None], 0.)
             s = tl.dot(q, tl.trans(k)) * (scale * LOG2E)
             dist = (t + shift)[:, None] - n[None, :]
-            s = tl.where((dist >= 0) & (dist < W), s, -float("inf"))
+            keep = (dist >= 0) & (dist < W)
+            if DOC:
+                keep = keep & (n[None, :] >= first[:, None])
+            s = tl.where(keep, s, -float("inf"))
             m_new = tl.maximum(m, tl.max(s, 1))
             m_safe = tl.where(m_new == -float("inf"), 0., m_new)
             alpha = tl.exp2(m - m_safe)
@@ -116,9 +156,9 @@ if triton is not None:
                      live[:, None])
 
     @triton.jit
-    def _window_dq(Q, K, V, DO, L, DELTA, DQ, TQ, TK, W, scale,
+    def _window_dq(Q, K, V, DO, L, DELTA, DQ, S, TQ, TK, W, scale,
                    H: tl.constexpr, HK: tl.constexpr, G: tl.constexpr, D: tl.constexpr,
-                   BM: tl.constexpr, BN: tl.constexpr):
+                   BM: tl.constexpr, BN: tl.constexpr, DOC: tl.constexpr):
         pid, bh = tl.program_id(0), tl.program_id(1)
         b, hk = (bh // HK).to(tl.int64), bh % HK
         shift = TK - TQ
@@ -133,6 +173,9 @@ if triton is not None:
         delta = tl.load(DELTA + head_row, live, 0.)
         last = tl.minimum((pid * BM + BM - 1) // G, TQ - 1) + shift
         lo = tl.maximum((pid * BM) // G + shift - W + 1, 0)
+        if DOC:
+            first = tl.load(S + b * TQ + t, live, TK)
+            lo = tl.maximum(lo, tl.min(first, 0))
         dq = tl.zeros((BM, D), tl.float32)
         for start in range(lo, last + 1, BN):
             n = start + tl.arange(0, BN)
@@ -141,16 +184,20 @@ if triton is not None:
             v = tl.load(V + koff[:, None] + d[None, :], (n <= last)[:, None], 0.)
             dist = (t + shift)[:, None] - n[None, :]
             s = tl.dot(q, tl.trans(k)) * (scale * LOG2E)
-            p = tl.where((dist >= 0) & (dist < W) & live[:, None], tl.exp2(s - lse[:, None]), 0.)
+            keep = (dist >= 0) & (dist < W) & live[:, None]
+            if DOC:
+                keep = keep & (n[None, :] >= first[:, None])
+            p = tl.where(keep, tl.exp2(s - lse[:, None]), 0.)
             ds = p * (tl.dot(do, tl.trans(v)) - delta[:, None])
             dq += tl.dot(ds.to(k.dtype), k)
         tl.store(DQ + head_row[:, None] * D + d[None, :], (dq * scale).to(DQ.dtype.element_ty), live[:, None])
 
     @triton.jit
-    def _window_dkv(Q, K, V, DO, L, DELTA, DK, DV, TQ, TK, W, scale,
+    def _window_dkv(Q, K, V, DO, L, DELTA, DK, DV, S, E, TQ, TK, W, scale,
                     H: tl.constexpr, HK: tl.constexpr, G: tl.constexpr, D: tl.constexpr,
-                    BM: tl.constexpr, BN: tl.constexpr):
-        """Key-block-centric: queries with 0 <= p - j < W, no atomics."""
+                    BM: tl.constexpr, BN: tl.constexpr, DOC: tl.constexpr):
+        """Key-block-centric: queries with 0 <= p - j < W, no atomics. DOC: also S[b, p] <= j,
+        and queries stop at the last document end E of the block's keys."""
         pid, bh = tl.program_id(0), tl.program_id(1)
         b, hk = (bh // HK).to(tl.int64), bh % HK
         shift = TK - TQ
@@ -164,6 +211,8 @@ if triton is not None:
         dv = tl.zeros((BN, D), tl.float32)
         t_lo = tl.maximum(pid * BN - shift, 0)
         t_hi = tl.minimum(pid * BN + BN - 1 + W - 1 - shift, TQ - 1)
+        if DOC:
+            t_hi = tl.minimum(t_hi, tl.max(tl.load(E + b * TK + n, kv_live, -1), 0) - shift)
         for r0 in range(t_lo * G, (t_hi + 1) * G, BM):
             rows = r0 + tl.arange(0, BM)
             t = rows // G
@@ -175,7 +224,10 @@ if triton is not None:
             delta = tl.load(DELTA + head_row, live, 0.)
             dist = (t + shift)[:, None] - n[None, :]
             s = tl.dot(q, tl.trans(k)) * (scale * LOG2E)
-            p = tl.where((dist >= 0) & (dist < W) & live[:, None], tl.exp2(s - lse[:, None]), 0.)
+            keep = (dist >= 0) & (dist < W) & live[:, None]
+            if DOC:
+                keep = keep & (n[None, :] >= tl.load(S + b * TQ + t, live, TK)[:, None])
+            p = tl.where(keep, tl.exp2(s - lse[:, None]), 0.)
             dv += tl.dot(tl.trans(p.to(do.dtype)), do)
             ds = p * (tl.dot(do, tl.trans(v)) - delta[:, None])
             dk += tl.dot(tl.trans(ds.to(q.dtype)), q)
@@ -222,10 +274,12 @@ if triton is not None:
 
     @triton.jit
     def _sparse_plan(I, UK, UB, MODE, UC, TQ, TK, W, NBLK,
-                     NI: tl.constexpr, BQ: tl.constexpr, NS: tl.constexpr, RATIO4: tl.constexpr, NW: tl.constexpr = 0):
+                     NI: tl.constexpr, BQ: tl.constexpr, NS: tl.constexpr, RATIO4: tl.constexpr, NW: tl.constexpr,
+                     S, DOC: tl.constexpr):
         """Records of one block of BQ queries. Union mode (the queries share keys): one record per
         distinct valid key with a bitmask of the queries that chose it. Pair mode: one record per
-        valid (query, slot). UK maps record -> key (-1 unused); UC counts the block's records."""
+        valid (query, slot). UK maps record -> key (-1 unused); UC counts the block's records.
+        DOC: keys before the query's document start S[b, query] are invalid."""
         g = tl.program_id(0)
         b = (g // NBLK).to(tl.int64)
         e = tl.arange(0, NS)
@@ -237,6 +291,8 @@ if triton is not None:
         if NW > 0:
             idx = tl.where(slot < NI, idx, t + TK - TQ - (slot - NI))
         ok = live & (idx >= 0) & tl.where(slot < NI, idx <= t + TK - TQ - W, True)
+        if DOC:
+            ok = ok & (idx >= tl.load(S + b * TQ + t, live, TK))
         comp = tl.sort(tl.where(ok, idx * BQ + qi, TK * BQ))
         key = comp // BQ
         first = ((e == 0) | (key != tl.gather(key, tl.maximum(e - 1, 0), 0))) & (key < TK)
@@ -257,7 +313,7 @@ if triton is not None:
     def _union_fwd(Q, K, V, UK, UB, UC, MODE, O, L, TQ, TK, W, NBLK, scale,
                    H: tl.constexpr, HK: tl.constexpr, G: tl.constexpr, D: tl.constexpr,
                    NI: tl.constexpr, BQ: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr,
-                   TMA: tl.constexpr):
+                   TMA: tl.constexpr, S, DOC: tl.constexpr):
         """Union-mode block: rows are its (query, head) pairs; the block's window keys, then its
         distinct selected keys, masked per query by the bitmask. Other blocks: empty loops."""
         g, hk = tl.program_id(0), tl.program_id(1)
@@ -276,13 +332,20 @@ if triton is not None:
         s_sum = tl.zeros((BM,), tl.float32)
         acc = tl.zeros((BM, D), tl.float32)
         last = tl.where(mine, tl.minimum(t0 + BQ - 1, TQ - 1) + shift, -1)
-        for start in range(tl.maximum(t0 + shift - W + 1, 0), last + 1, BN):
+        lo = tl.maximum(t0 + shift - W + 1, 0)
+        if DOC:
+            first = tl.load(S + b * TQ + t, live, TK)
+            lo = tl.maximum(lo, tl.min(first, 0))
+        for start in range(lo, last + 1, BN):
             n = start + tl.arange(0, BN)
             rows = (b * TK + n) * HK + hk
             k = _rows(K, rows, n <= last, D, TMA)
             v = _rows(V, rows, n <= last, D, TMA)
             dist = (t + shift)[:, None] - n[None, :]
-            m, s_sum, acc = _online_step(q, k, v, (dist >= 0) & (dist < W) & live[:, None], m, s_sum, acc, scale)
+            keep = (dist >= 0) & (dist < W) & live[:, None]
+            if DOC:
+                keep = keep & (n[None, :] >= first[:, None])
+            m, s_sum, acc = _online_step(q, k, v, keep, m, s_sum, acc, scale)
         rec = g.to(tl.int64) * (BQ * NI)
         count = tl.where(mine, tl.load(UC + g), 0)
         for u0 in range(0, count, BN):
@@ -302,7 +365,7 @@ if triton is not None:
     def _pair_fwd(Q, K, V, UK, MODE, O, L, TQ, TK, W, NBLK, scale,
                   H: tl.constexpr, HK: tl.constexpr, G: tl.constexpr, D: tl.constexpr,
                   NI: tl.constexpr, BQ: tl.constexpr, BG: tl.constexpr, BN: tl.constexpr,
-                  TMA: tl.constexpr):
+                  TMA: tl.constexpr, S, DOC: tl.constexpr):
         """Pair-mode query: its window, then its own records; heads as rows."""
         pid, hk = tl.program_id(0), tl.program_id(1)
         g = pid // BQ
@@ -318,7 +381,10 @@ if triton is not None:
         m = tl.full((BG,), -float("inf"), tl.float32)
         s_sum = tl.zeros((BG,), tl.float32)
         acc = tl.zeros((BG, D), tl.float32)
-        for start in range(tl.maximum(pos - W + 1, 0), tl.where(mine, pos + 1, 0), BN):
+        lo = tl.maximum(pos - W + 1, 0)
+        if DOC:
+            lo = tl.maximum(lo, tl.load(S + b * TQ + t, mine, 0))
+        for start in range(lo, tl.where(mine, pos + 1, 0), BN):
             n = start + tl.arange(0, BN)
             rows = (b * TK + n) * HK + hk
             k = _rows(K, rows, n <= pos, D, TMA)
@@ -443,11 +509,12 @@ if triton is not None:
             tl.store(DVW + out + d, acc_v)
 
     @triton.jit
-    def _selection_probs(Q, K, L, P, TQ, TK, W, C0, NK, scale,
+    def _selection_probs(Q, K, L, P, S, TQ, TK, W, C0, NK, scale,
                          H: tl.constexpr, HK: tl.constexpr, G: tl.constexpr, D: tl.constexpr,
-                         BM: tl.constexpr, BN: tl.constexpr, FILL: tl.constexpr):
-        """Head-mean causal softmax probabilities of candidate keys (p - j >= W), else -1.
-        Without FILL, tiles with no candidate are not written (the fused top-k never reads them)."""
+                         BM: tl.constexpr, BN: tl.constexpr, FILL: tl.constexpr, DOC: tl.constexpr):
+        """Head-mean causal softmax probabilities of candidate keys (p - j >= W; DOC: and
+        j >= S[b, p], the query's document start), else -1. Without FILL, tiles with no
+        candidate are not written (the fused top-k never reads them)."""
         pid_n, pid_m, b = tl.program_id(0), tl.program_id(1), tl.program_id(2).to(tl.int64)
         shift = TK - TQ
         t = C0 + pid_m * BM + tl.arange(0, BM)
@@ -455,7 +522,11 @@ if triton is not None:
         live = t < TQ
         rows = (b * tl.num_programs(1) * BM + pid_m * BM + tl.arange(0, BM)).to(tl.int64)
         d = tl.arange(0, D)
-        if pid_n * BN + W <= C0 + pid_m * BM + BM - 1 + shift:
+        has = pid_n * BN + W <= C0 + pid_m * BM + BM - 1 + shift
+        if DOC:
+            first = tl.load(S + b * TQ + t, live, TK)
+            has = has & (pid_n * BN + BN - 1 >= tl.min(first, 0))
+        if has:
             acc = tl.zeros((BM, BN), tl.float32)
             for hk in range(HK):
                 k = tl.load(K + ((b * TK + n[:, None]) * HK + hk) * D + d[None, :], (n < NK)[:, None], 0.)
@@ -465,32 +536,41 @@ if triton is not None:
                     lse = tl.load(L + (b * TQ + t) * H + head, live, 0.) * LOG2E
                     acc += tl.exp2(tl.dot(q, tl.trans(k)) * (scale * LOG2E) - lse[:, None])
             cand = ((t + shift)[:, None] - n[None, :] >= W) & live[:, None] & (n < NK)[None, :]
+            if DOC:
+                cand = cand & (n[None, :] >= first[:, None])
             tl.store(P + rows[:, None] * NK + n[None, :], tl.where(cand, acc / H, -1.), (n < NK)[None, :])
         elif FILL:
             tl.store(P + rows[:, None] * NK + n[None, :], tl.full((BM, BN), -1., tl.float32), (n < NK)[None, :])
 
     @triton.jit
-    def _selection_end(END, ROWS: tl.constexpr, STRIDE: tl.constexpr, BATCH: tl.constexpr,
-                       FIRST: tl.constexpr, COLS: tl.constexpr, TOPK: tl.constexpr, BLOCK: tl.constexpr):
+    def _selection_end(END, S, ROWS: tl.constexpr, STRIDE: tl.constexpr, BATCH: tl.constexpr,
+                       FIRST: tl.constexpr, COLS: tl.constexpr, TOPK: tl.constexpr, BLOCK: tl.constexpr,
+                       SQ0, STQ, DOC: tl.constexpr):
         x = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
         r = x % STRIDE
         count = tl.minimum(tl.maximum(FIRST + r, 0), COLS)
-        tl.store(END + x, tl.where((r < ROWS) & (count > TOPK), count, 0), x < BATCH * STRIDE)
+        many = count > TOPK
+        if DOC:  # Candidates are S[b, query]..count-1.
+            many = count - tl.load(S + (x // STRIDE) * STQ + SQ0 + r, (r < ROWS) & (x < BATCH * STRIDE), 0) > TOPK
+        tl.store(END + x, tl.where((r < ROWS) & many, count, 0), x < BATCH * STRIDE)
 
     @triton.jit
     def _select_rows(P, OUT, TQ, TK, W, C0, NK, ROWS,
                      KSEL: tl.constexpr, KP: tl.constexpr, BLOCK: tl.constexpr,
-                     CHOSEN, THRESHOLD: tl.constexpr):
+                     CHOSEN, THRESHOLD: tl.constexpr, S, SQ0, STQ, DOC: tl.constexpr):
         """Top-KSEL candidates of one probability row, ascending key order, -1 padded: an exact
         radix select on the FP32 bits (4 passes of 8 bits), then one compacting pass. Exact ties
-        at the threshold keep the lowest keys."""
+        at the threshold keep the lowest keys. DOC: candidates start at S[b, SQ0 + t]."""
         r, b = tl.program_id(0), tl.program_id(1).to(tl.int64)
         t = C0 + r
-        count = tl.minimum(tl.maximum(t + TK - TQ - W + 1, 0), NK)  # Candidates: keys 0..count-1.
+        count = tl.minimum(tl.maximum(t + TK - TQ - W + 1, 0), NK)  # Candidates: keys lo..count-1.
+        lo = 0
+        if DOC:
+            lo = tl.minimum(tl.load(S + b * STQ + SQ0 + t), count)
         out = OUT + (b * TQ + t) * KSEL
         o = tl.arange(0, KP)
-        if count <= KSEL:
-            tl.store(out + o, tl.where(o < count, o, -1), o < KSEL)
+        if count - lo <= KSEL:
+            tl.store(out + o, tl.where(o < count - lo, lo + o, -1), o < KSEL)
         else:
             row = P + (b * ROWS + r) * NK
             if THRESHOLD:
@@ -498,7 +578,7 @@ if triton is not None:
                 values = tl.load(row + chosen, o < KSEL, float("inf"))
                 prefix = tl.min(values, 0).to(tl.int32, bitcast=True)
                 above_count = 0
-                for start in range(0, count, BLOCK):
+                for start in range(lo, count, BLOCK):
                     n = start + tl.arange(0, BLOCK)
                     x = tl.load(row + n, n < count, 0.).to(tl.int32, bitcast=True)
                     above_count += tl.sum(((n < count) & (x > prefix)).to(tl.int32), 0)
@@ -509,7 +589,7 @@ if triton is not None:
                 need = KSEL
                 for i in tl.static_range(4):
                     hist = tl.zeros((256,), tl.int32)
-                    for start in range(0, count, BLOCK):
+                    for start in range(lo, count, BLOCK):
                         n = start + tl.arange(0, BLOCK)
                         x = tl.load(row + n, n < count, 0.).to(tl.int32, bitcast=True)  # >= 0: monotone bits.
                         match = n < count
@@ -522,7 +602,7 @@ if triton is not None:
                     prefix = (prefix << 8) | digit
             taken = 0
             ties = 0
-            for start in range(0, count, BLOCK):
+            for start in range(lo, count, BLOCK):
                 n = start + tl.arange(0, BLOCK)
                 x = tl.load(row + n, n < count, 0.).to(tl.int32, bitcast=True)
                 tie = (n < count) & (x == prefix)
@@ -540,26 +620,30 @@ def _has_deep_select():
 
 @torch.library.custom_op("ohara_attention::deep_select", mutates_args=())
 def _deep_select(probs: torch.Tensor, length: int, keys: int, window: int,
-                 start: int, rows: int, topk: int) -> torch.Tensor:
-    """DeepSelect supplies the threshold; our compaction preserves ascending/lowest-key ties."""
+                 start: int, rows: int, topk: int, starts: torch.Tensor | None = None) -> torch.Tensor:
+    """DeepSelect supplies the threshold; our compaction preserves ascending/lowest-key ties.
+    ``starts``: document starts (B, length); keys before them hold -1 (FILL) and are skipped."""
     import deep_select
 
     batch, stride, cols = probs.shape
     end = torch.empty(batch * stride, device=probs.device, dtype=torch.int32)
+    doc = dict(S=end if starts is None else starts, SQ0=start, STQ=length, DOC=starts is not None)
     _selection_end[(triton.cdiv(batch * stride, 256),)](
-        end, rows, stride, batch, start + keys - length - window + 1, cols, topk, BLOCK=256)
+        end, doc["S"], rows, stride, batch, start + keys - length - window + 1, cols, topk,
+        BLOCK=256, SQ0=start, STQ=length, DOC=doc["DOC"])
     aligned = F.pad(probs, (0, (-cols) % 256)) if cols % 256 else probs
     _, chosen = deep_select.topk(aligned.view(batch * stride, -1), topk, end=end, indices_type=torch.int32,
                                 idx_oob_fill_value=0, return_value=False, abort_when_nan_found=False)
     result = torch.empty((batch, stride, topk), device=probs.device, dtype=torch.int32)
     _select_rows[(rows, batch)](probs, result, stride, keys - length + stride + start, window, 0, cols, stride,
                                 KSEL=topk, KP=triton.next_power_of_2(topk), BLOCK=1024,
-                                CHOSEN=chosen, THRESHOLD=True, num_warps=4)
+                                CHOSEN=chosen, THRESHOLD=True, **doc,
+                                num_warps=4)
     return result
 
 
 @_deep_select.register_fake
-def _(probs, length, keys, window, start, rows, topk):
+def _(probs, length, keys, window, start, rows, topk, starts=None):
     return probs.new_empty((*probs.shape[:2], topk), dtype=torch.int32)
 
 
@@ -584,28 +668,34 @@ def _dims(q, k):
     return dict(H=heads, HK=k.size(2), G=heads // k.size(2), D=dim)
 
 
-def _window_forward(q, k, v, window, store_output=True, bm=128, bn=64):
+def _window_forward(q, k, v, window, store_output=True, bm=128, bn=64, starts=None):
+    """``starts`` (B, Lq) int32: restrict each query to keys at or after its document start."""
     out = torch.empty_like(q) if store_output else q
     lse = torch.empty(q.shape[:3], device=q.device, dtype=torch.float32)
     dims = _dims(q, k)
     grid = (triton.cdiv(q.size(1) * dims["G"], bm), q.size(0) * dims["HK"])
-    _window_fwd[grid](q, k, v, out, lse, q.size(1), k.size(1), window, q.size(3) ** -0.5, **dims,
-                      BM=bm, BN=bn, STORE_O=store_output, num_warps=8, num_stages=2)
+    doc = dict(DOC=starts is not None)
+    _window_fwd[grid](q, k, v, out, lse, lse if starts is None else starts, q.size(1), k.size(1), window,
+                      q.size(3) ** -0.5, **dims, BM=bm, BN=bn, STORE_O=store_output, **doc, num_warps=8,
+                      num_stages=2)
     return out, lse
 
 
-def _window_dq_into(q, k, v, do, lse, delta, dq, window, bm=128, bn=32):
+def _window_dq_into(q, k, v, do, lse, delta, dq, window, bm=128, bn=32, starts=None):
     dims = _dims(q, k)
+    doc = dict(DOC=starts is not None)
     _window_dq[(triton.cdiv(q.size(1) * dims["G"], bm), q.size(0) * dims["HK"])](
-        q, k, v, do, lse, delta, dq, q.size(1), k.size(1), window, q.size(3) ** -0.5, **dims,
-        BM=bm, BN=bn, num_warps=8, num_stages=2)
+        q, k, v, do, lse, delta, dq, lse if starts is None else starts, q.size(1), k.size(1), window,
+        q.size(3) ** -0.5, **dims, BM=bm, BN=bn, **doc, num_warps=8, num_stages=2)
 
 
-def _window_dkv_into(q, k, v, do, lse, delta, dk, dv, window, bm=64, bn=64):
+def _window_dkv_into(q, k, v, do, lse, delta, dk, dv, window, bm=64, bn=64, starts=None, ends=None):
+    """``ends`` (B, Lk) int32: each key's document end, bounding the queries that can see it."""
     dims = _dims(q, k)
+    doc = dict(DOC=starts is not None)
     _window_dkv[(triton.cdiv(k.size(1), bn), q.size(0) * dims["HK"])](
-        q, k, v, do, lse, delta, dk, dv, q.size(1), k.size(1), window, q.size(3) ** -0.5, **dims,
-        BM=bm, BN=bn, num_warps=8, num_stages=2)
+        q, k, v, do, lse, delta, dk, dv, lse if starts is None else starts, lse if ends is None else ends,
+        q.size(1), k.size(1), window, q.size(3) ** -0.5, **dims, BM=bm, BN=bn, **doc, num_warps=8, num_stages=2)
 
 
 def _delta(grad, out):
@@ -634,6 +724,29 @@ class _WindowAttention(torch.autograd.Function):
         return dq, dk, dv, None
 
 
+class _DocumentWindowAttention(torch.autograd.Function):
+    """Window attention restricted to each query's document (window = Lk: varlen causal).
+    Returns (output, (B, Lq, H) FP32 LSE); the LSE is not differentiable."""
+
+    @staticmethod
+    def forward(ctx, q, k, v, window, starts, ends):
+        out, lse = _window_forward(q, k, v, window, starts=starts)
+        ctx.save_for_backward(q, k, v, out, lse, starts, ends)
+        ctx.window = window
+        ctx.mark_non_differentiable(lse)
+        return out, lse
+
+    @staticmethod
+    def backward(ctx, grad, grad_lse):
+        q, k, v, out, lse, starts, ends = ctx.saved_tensors
+        grad = grad.contiguous()
+        delta = _delta(grad, out)
+        dq, dk, dv = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
+        _window_dq_into(q, k, v, grad, lse, delta, dq, ctx.window, starts=starts)
+        _window_dkv_into(q, k, v, grad, lse, delta, dk, dv, ctx.window, starts=starts, ends=ends)
+        return dq, dk, dv, None, None, None
+
+
 _FOLD_WINDOW = "auto"
 _UNION_RATIO4 = 7  # Union mode when a block's valid pairs >= 7/4 x its distinct keys (tuned on GB300).
 _RECORD_CAP = 1 << 21  # Records per backward chunk: the dK/dV record buffer is <= 1 GB (D=128, BF16).
@@ -655,7 +768,7 @@ class _SparsePlan:
     backward sizes its record buffer and chunks without stalling the GPU queue.
     """
 
-    def __init__(self, indices, window, keys, group):
+    def __init__(self, indices, window, keys, group, starts=None):
         batch, length, slots = indices.shape
         self.bq = max(1, min(32, _BLOCK_ROWS // group, 4096 // slots))
         self.fold_window = window > 0 and (
@@ -672,12 +785,13 @@ class _SparsePlan:
         _sparse_plan[(blocks,)](indices.to(torch.int32).contiguous(), self.keys, self.bits, self.mode, self.count,
                                 length, keys, window, self.nblk, NI=slots, BQ=self.bq,
                                 NS=triton.next_power_of_2(self.records), RATIO4=_UNION_RATIO4,
-                                NW=window if self.fold_window else 0, num_warps=4)
+                                NW=window if self.fold_window else 0,
+                                S=indices if starts is None else starts, DOC=starts is not None, num_warps=4)
         self.totals = torch.empty(blocks, dtype=torch.int64, pin_memory=True)
         self.totals.copy_(self.count.cumsum(0), non_blocking=True)
         self.ready = torch.cuda.Event()
         self.ready.record()
-        self.indices, self.reverse = indices, None
+        self.indices, self.starts, self.reverse = indices, starts, None
 
     def csr(self, batch, keys, kv_heads):
         """Chunks of blocks with <= _RECORD_CAP records, and the records sorted by (chunk, batch,
@@ -720,13 +834,16 @@ def clear_plans():
     _plans.clear()
 
 
-def _sparse_plan_for(indices, window, keys, group):
+def _sparse_plan_for(indices, window, keys, group, starts=None):
     """Cached per indices tensor: the P layers that reuse one selection build the plan once."""
     version = 0 if indices.is_inference() else indices._version
     key = (indices.data_ptr(), version, tuple(indices.shape), indices.device, window, keys, group)
+    if starts is not None:
+        key += (starts.data_ptr(), 0 if starts.is_inference() else starts._version)
     plan = _plans.pop(key, None)
     if plan is None:
-        plan = _SparsePlan(indices, window, keys, group)  # Holds `indices`, so its address stays unique.
+        # Holds `indices` (and `starts`), so their addresses stay unique.
+        plan = _SparsePlan(indices, window, keys, group, starts)
         while len(_plans) >= _PLAN_CACHE:
             _plans.popitem(last=False)
     _plans[key] = plan
@@ -762,31 +879,34 @@ def _sparse_launch(q, k, plan, indices):
 
 @torch.library.custom_op("ohara_attention::sparse_fwd", mutates_args=())
 def _sparse_fwd(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, indices: torch.Tensor,
-                window: int) -> tuple[torch.Tensor, torch.Tensor]:
-    plan = _sparse_plan_for(indices, window, k.size(1), q.size(2) // k.size(2))
+                window: int, starts: torch.Tensor | None = None,
+                ends: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+    plan = _sparse_plan_for(indices, window, k.size(1), q.size(2) // k.size(2), starts)
     dims, union, pair = _sparse_launch(q, k, plan, indices)
     out = torch.empty_like(q)
     lse = torch.empty(q.shape[:3], device=q.device, dtype=torch.float32)
     blocks = q.size(0) * plan.nblk
     shape = (q.size(1), k.size(1), 0 if plan.fold_window else window, plan.nblk, q.size(3) ** -0.5)
     k_rows, v_rows = _row_source(k), _row_source(v)
+    doc = dict(S=out if starts is None else starts, DOC=starts is not None)
     _union_fwd[(blocks, dims["HK"])](q, k_rows, v_rows, plan.keys, plan.bits, plan.count, plan.mode, out, lse,
-                                     *shape, **dims, **union, **_tiles("union_fwd"))
+                                     *shape, **dims, **union, **_tiles("union_fwd"), **doc)
     _pair_fwd[(blocks * plan.bq, dims["HK"])](q, k_rows, v_rows, plan.keys, plan.mode, out, lse, *shape, **dims,
-                                              **pair, **_tiles("pair_fwd"))
+                                              **pair, **_tiles("pair_fwd"), **doc)
     return out, lse
 
 
 @_sparse_fwd.register_fake
-def _(q, k, v, indices, window):
+def _(q, k, v, indices, window, starts=None, ends=None):
     return torch.empty_like(q), q.new_empty(q.shape[:3], dtype=torch.float32)
 
 
 @torch.library.custom_op("ohara_attention::sparse_bwd", mutates_args=())
 def _sparse_bwd(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, indices: torch.Tensor, out: torch.Tensor,
-                lse: torch.Tensor, grad: torch.Tensor, window: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+                lse: torch.Tensor, grad: torch.Tensor, window: int, starts: torch.Tensor | None = None,
+                ends: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     batch, keys = q.size(0), k.size(1)
-    plan = _sparse_plan_for(indices, window, keys, q.size(2) // k.size(2))
+    plan = _sparse_plan_for(indices, window, keys, q.size(2) // k.size(2), starts)
     dims, union, pair = _sparse_launch(q, k, plan, indices)
     rank, offsets, chunks, most = plan.csr(batch, keys, dims["HK"])
     delta = _delta(grad, out)
@@ -797,8 +917,8 @@ def _sparse_bwd(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, indices: torc
         dk_window.zero_()
         dv_window.zero_()
     else:
-        _window_dq_into(q, k, v, grad, lse, delta, dq_window, window)
-        _window_dkv_into(q, k, v, grad, lse, delta, dk_window, dv_window, window)
+        _window_dq_into(q, k, v, grad, lse, delta, dq_window, window, starts=starts)
+        _window_dkv_into(q, k, v, grad, lse, delta, dk_window, dv_window, window, starts=starts, ends=ends)
     dk, dv = torch.empty_like(k), torch.empty_like(v)
     records = q.new_empty(max(1, most) * dims["HK"], 2 * q.size(3))
     k_rows, v_rows = _row_source(k), _row_source(v)
@@ -820,7 +940,7 @@ def _sparse_bwd(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, indices: torc
 
 
 @_sparse_bwd.register_fake
-def _(q, k, v, indices, out, lse, grad, window):
+def _(q, k, v, indices, out, lse, grad, window, starts=None, ends=None):
     return torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
 
 
@@ -829,12 +949,18 @@ def _sparse_setup(ctx, inputs, output):
     ctx.window = inputs[4]
 
 
+def _sparse_triton_setup(ctx, inputs, output):
+    documents = (*inputs[5:7], None, None)[:2]  # (starts, ends); absent when not passed
+    ctx.save_for_backward(*inputs[:4], *output, *documents)
+    ctx.window = inputs[4]
+
+
 def _sparse_backward(ctx, grad, grad_lse):
-    q, k, v, indices, out, lse = ctx.saved_tensors
-    return *_sparse_bwd(q, k, v, indices, out, lse, grad.contiguous(), ctx.window), None, None
+    q, k, v, indices, out, lse, starts, ends = ctx.saved_tensors
+    return *_sparse_bwd(q, k, v, indices, out, lse, grad.contiguous(), ctx.window, starts, ends), None, None, None, None
 
 
-_sparse_fwd.register_autograd(_sparse_backward, setup_context=_sparse_setup)
+_sparse_fwd.register_autograd(_sparse_backward, setup_context=_sparse_triton_setup)
 
 
 def _cute_sparse_queries(slots, window):
@@ -974,15 +1100,25 @@ def _has_fa4():
     return True
 
 
-def sliding_window_attention(q, k, v, window, backend="auto"):
+def sliding_window_attention(q, k, v, window, backend="auto", starts=None, ends=None):
     """Causal attention to the last ``window`` keys (self included); GQA from the shapes.
 
     ``k``/``v`` may carry extra history in front (CP halo: ``Lk = Lq + window - 1``).
     Backends: "fa4" (flash_attn.cute window_size; the default on SM100+ when installed),
     "triton", "flex"/"flex_flash" (FlexAttention Triton/FA4 backend, cached block mask; the
     mask build is O(Lq * Lk) memory) and "torch" (dense masked SDPA, the default on CPU).
+
+    ``starts`` (B, L) (packed documents, Lk == Lq; see ``document_starts``) also hides keys
+    before each query's document start; every CUDA backend then runs the Triton kernels.
+    ``ends`` (``document_ends(starts)``) is derived when not given.
     """
     q, k, v = _check(q, k, v)
+    if starts is not None:
+        starts, ends = _documents(q, k, starts, ends)
+        if not _use_triton(q, "torch" if backend == "torch" else "auto"):
+            mask = window_mask(q.size(1), window, q.device, k.size(1)) & document_mask(starts, k.size(1))
+            return _reference(q, k, v, mask[:, None])
+        return _DocumentWindowAttention.apply(*_check_triton(q, k, v), window, starts, ends)[0]
     if backend == "auto":
         backend = "fa4" if q.is_cuda and _has_fa4() else "triton" if q.is_cuda else "torch"
     if backend == "fa4":
@@ -998,7 +1134,7 @@ def sliding_window_attention(q, k, v, window, backend="auto"):
     return _WindowAttention.apply(*_check_triton(q, k, v), window)
 
 
-def sparse_index_attention(q, k, v, indices, window, backend="auto"):
+def sparse_index_attention(q, k, v, indices, window, backend="auto", starts=None, ends=None):
     """Each query (key position p) attends to keys p-window+1..p plus ``indices`` (B, Lq, K).
 
     Index entries outside 0..p-window (-1 padding, future keys, keys already in the window)
@@ -1009,10 +1145,19 @@ def sparse_index_attention(q, k, v, indices, window, backend="auto"):
     an opt-in FA4 CuTe backend for BF16 14x128 MQA on SM100/103. It uses additional
     gathered K/V and gradient partial buffers; see docs/pretrain/kernels_attention.md.
     ``auto`` keeps Triton on CUDA and the dense reference on CPU.
+
+    ``starts`` (B, L) (packed documents, Lk == Lq): keys before each query's document start
+    are ignored, in the forced window and the indices alike (Triton or the reference).
     """
     q, k, v = _check(q, k, v)
     if indices.shape[:2] != q.shape[:2] or indices.size(-1) < 1:
         raise ValueError("indices must be (B, Lq, K) with K >= 1")
+    if starts is not None:
+        starts, ends = _documents(q, k, starts, ends)
+        if not _use_triton(q, "torch" if backend == "torch" else "auto"):
+            mask = indices_mask(indices, window, k.size(1)) & document_mask(starts, k.size(1))
+            return _reference(q, k, v, mask[:, None])
+        return _sparse_fwd(*_check_triton(q, k, v), indices, window, starts, ends)[0]
     if backend == "cute":
         if (not q.is_cuda or not _has_sparse_cute(q.device) or q.shape[2:] != (14, 128) or k.size(2) != 1
                 or q.dtype != torch.bfloat16 or k.dtype != q.dtype or v.dtype != q.dtype
@@ -1025,15 +1170,27 @@ def sparse_index_attention(q, k, v, indices, window, backend="auto"):
     return _sparse_fwd(*_check_triton(q, k, v), indices, window)[0]
 
 
-def causal_attention(q, k, v, return_lse=False, backend="auto"):
+def causal_attention(q, k, v, return_lse=False, backend="auto", starts=None, ends=None):
     """Full causal attention with shared KV heads, no KV copies; bottom-right when Lk > Lq.
 
     "auto" runs SDPA preferring cuDNN (traceable by torch.compile), or FA4 when
     ``return_lse`` is set, Lk > Lq or deterministic algorithms are enabled, on SM100+;
     "torch" is the dense reference (default on CPU). With ``return_lse`` also returns the
     (B, Lq, H) FP32 log-sum-exp, which ``select_topk(lse=)`` reuses instead of recomputing it.
+
+    ``starts`` (B, L) (packed documents, Lk == Lq): attention within each query's document
+    (varlen causal). On CUDA it runs the Triton window kernels with window = L, which skip key
+    blocks outside the documents and return the LSE; "torch" is the dense reference.
     """
     q, k, v = _check(q, k, v)
+    if starts is not None:
+        starts, ends = _documents(q, k, starts, ends)
+        if not _use_triton(q, "torch" if backend == "torch" else "auto"):
+            out = _reference(q, k, v, (window_mask(q.size(1), k.size(1), q.device, k.size(1))
+                                       & document_mask(starts, k.size(1)))[:, None])
+            return (out, causal_lse(q.detach(), k.detach(), starts)) if return_lse else out
+        out, lse = _DocumentWindowAttention.apply(*_check_triton(q, k, v), k.size(1), starts, ends)
+        return (out, lse) if return_lse else out
     if backend == "auto":
         fa4 = return_lse or k.size(1) != q.size(1) or torch.are_deterministic_algorithms_enabled()
         fa4 = fa4 and q.is_cuda and _has_fa4()
@@ -1058,19 +1215,23 @@ def causal_attention(q, k, v, return_lse=False, backend="auto"):
     return (out, causal_lse(q.detach(), k.detach())) if return_lse else out
 
 
-def causal_lse(q, k):
-    """Per-(query, head) log-sum-exp of the scaled causal scores, (B, Lq, H) FP32."""
+def causal_lse(q, k, starts=None):
+    """Per-(query, head) log-sum-exp of the scaled causal scores, (B, Lq, H) FP32; ``starts``
+    (B, L) restricts each query to its document."""
+    starts = _documents(q, k, starts, None)[0] if starts is not None else None
     if not q.is_cuda:
         scores = torch.einsum("bthd,bshd->bhts", q.float(), k.float().repeat_interleave(
             q.size(2) // k.size(2), 2)) * q.size(3) ** -0.5
         causal = window_mask(q.size(1), k.size(1), q.device, k.size(1))
+        if starts is not None:
+            causal = (causal & document_mask(starts, k.size(1)))[:, None]
         return scores.masked_fill(~causal, -torch.inf).logsumexp(-1).transpose(1, 2)
     q, k, _ = _check_triton(q, k, k)
-    return _window_forward(q, k, k, k.size(1), store_output=False)[1]
+    return _window_forward(q, k, k, k.size(1), store_output=False, starts=starts)[1]
 
 
 @torch.no_grad()
-def select_topk(q, k, window, topk, chunk=None, lse=None, head_mean=None):
+def select_topk(q, k, window, topk, chunk=None, lse=None, head_mean=None, starts=None):
     """Indices (B, Lq, topk) int32, -1 padded, of the ``topk`` keys j <= p - window with the
     largest head-mean causal softmax probability; ``select_tokens`` minus its forced window.
 
@@ -1083,15 +1244,20 @@ def select_topk(q, k, window, topk, chunk=None, lse=None, head_mean=None):
     ``head_mean``, e.g. ``lambda p: funcol.all_reduce(p, "avg", group)``: it maps each chunk's
     (B, chunk, keys) local-head mean to the mean over all heads (non-candidates are -1 on
     every rank, so averaging keeps them -1).
+
+    ``starts`` (B, L) (packed documents, Lk == Lq): candidates are only the keys
+    starts[p] <= j <= p - window, and ``lse`` must be the document-restricted one.
     """
     q, k, _ = _check(q, k, k)
     batch, length, heads, dim = q.shape
     shift = k.size(1) - length
+    if starts is not None:
+        starts = _documents(q, k, starts, None)[0]
     result = torch.full((batch, length, topk), -1, dtype=torch.int32, device=q.device)
     first = max(0, window - shift)  # First query with a candidate key.
     if topk == 0 or first >= length:
         return result
-    lse = (causal_lse(q, k) if lse is None else lse).float().contiguous()
+    lse = (causal_lse(q, k, starts) if lse is None else lse).float().contiguous()
     if chunk is None:
         chunk = max(128, (1 << 27) // (batch * k.size(1)) // 128 * 128)
     if q.is_cuda:
@@ -1105,17 +1271,22 @@ def select_topk(q, k, window, topk, chunk=None, lse=None, head_mean=None):
             cols = triton.cdiv(keys, 256) * 256 if vendor else keys
             probs = torch.empty(batch, triton.cdiv(stop - start, bm) * bm, cols, device=q.device)
             grid = (triton.cdiv(keys, bn), triton.cdiv(stop - start, bm), batch)
-            _selection_probs[grid](q, k, lse, probs, length, k.size(1), window, start, cols, dim ** -0.5,
-                                   **_dims(q, k), BM=bm, BN=bn, FILL=head_mean is not None, num_warps=4,
-                                   num_stages=2)
+            # Documents: DeepSelect scans keys from 0, so the skipped tiles before a start need -1s.
+            fill = head_mean is not None or (vendor and starts is not None)
+            doc = dict(DOC=starts is not None)
+            _selection_probs[grid](q, k, lse, probs, lse if starts is None else starts, length, k.size(1), window,
+                                   start, cols, dim ** -0.5, **_dims(q, k), BM=bm, BN=bn, FILL=fill, **doc,
+                                   num_warps=4, num_stages=2)
             if vendor:
                 result[:, start:stop] = _deep_select(probs, length, k.size(1), window, start,
-                                                    stop - start, topk)[:, :stop - start]
+                                                    stop - start, topk, starts)[:, :stop - start]
                 continue
             if head_mean is None:  # Fused top-k straight into the result (ascending indices).
                 _select_rows[(stop - start, batch)](probs, result, length, k.size(1), window, start, keys,
                                                     probs.size(1), KSEL=topk, KP=triton.next_power_of_2(topk),
-                                                    BLOCK=1024, CHOSEN=result, THRESHOLD=False, num_warps=4)
+                                                    BLOCK=1024, CHOSEN=result, THRESHOLD=False,
+                                                    S=result if starts is None else starts, SQ0=0, STQ=length, **doc,
+                                                    num_warps=4)
                 continue
             probs = probs[:, :stop - start]
         else:
@@ -1125,7 +1296,10 @@ def select_topk(q, k, window, topk, chunk=None, lse=None, head_mean=None):
             probs = (scores - lse[:, start:stop, :, None]).exp().mean(2)
             distance = torch.arange(start + shift, stop + shift, device=q.device)[:, None] - torch.arange(
                 keys, device=q.device)
-            probs = probs.masked_fill(distance < window, -1.0)
+            hidden = distance < window
+            if starts is not None:
+                hidden = hidden | (torch.arange(keys, device=q.device) < starts[:, start:stop, None])
+            probs = probs.masked_fill(hidden, -1.0)
         if head_mean is not None:
             probs = head_mean(probs)
         values, indices = probs.topk(min(topk, keys), dim=-1, sorted=False)

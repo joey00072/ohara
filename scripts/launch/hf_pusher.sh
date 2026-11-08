@@ -45,7 +45,7 @@ mkdir -p "$WANDB_CACHE_DIR" "$WANDB_CONFIG_DIR" "/tmp/ohara-hf-export/$RUN_NAME"
 
 ARGS=(--run-dir "$RUN" --export-dir "/tmp/ohara-hf-export/$RUN_NAME"
       --model-repo "${MODEL_REPO:-joey00072/ohara-d28-a1b-stage1}"
-      --state-repo "${STATE_REPO:-joey00072/ohara-d28-a1b-stage1-state}"
+      --state-repo "${STATE_REPO-joey00072/ohara-d28-a1b-stage1-state}"
       --state-every-hours "${STATE_EVERY_HOURS:-1}" --keep "${KEEP:-3}" --keep-model "${KEEP_MODEL:-3}"
       --pin "${PIN-pre_decay}" --poll "${POLL:-120}" --threads "${CPUS:-4}")
 [ -n "${TRAIN_CODE:-}" ] && ARGS+=(--code-dir "$TRAIN_CODE")

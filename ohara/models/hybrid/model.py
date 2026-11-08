@@ -51,9 +51,15 @@ def attend(q, k, v, mask=None, causal=False, exclusive=False):
     return exclude_own(y, v) if exclusive else y
 
 
+def documents(state):
+    """Keyword arguments restricting attention to packed documents (``Config.document_mask``)."""
+    starts = getattr(state, "starts", None)
+    return {} if starts is None else dict(starts=starts, ends=state.ends)
+
+
 def window_attention(q, k, v, state, exclusive=False):
     """S layers and the gated local branch: causal sliding window of ``state.window``."""
-    y = kernels.sliding_window_attention(q, k, v, state.window, state.backend)
+    y = kernels.sliding_window_attention(q, k, v, state.window, state.backend, **documents(state))
     return exclude_own(y, v) if exclusive else y
 
 
@@ -61,7 +67,9 @@ def causal_attention(q, k, v, state, exclusive=False, return_lse=False):
     """F and G layers: full causal attention, optionally with the (B, T, H) FP32 log-sum-exp."""
     # With FA4 allowed, one pass returns the LSE for selection; else cuDNN SDPA plus a Triton LSE pass.
     backend = "auto" if state.backend in ("auto", "fa4") else "sdpa"
-    y = kernels.causal_attention(q, k, v, return_lse=return_lse, backend=backend)
+    if state.backend == "torch" and documents(state):
+        backend = "torch"  # Document masks run Triton on CUDA unless the reference is asked for.
+    y = kernels.causal_attention(q, k, v, return_lse=return_lse, backend=backend, **documents(state))
     y, lse = y if return_lse else (y, None)
     y = exclude_own(y, v) if exclusive else y
     return (y, lse) if return_lse else y
@@ -72,7 +80,7 @@ def selected_attention(q, k, v, state, exclusive=False):
     if state.selection.size(-1) == 0:
         return window_attention(q, k, v, state, exclusive)
     backend = "torch" if state.backend == "torch" else "auto"
-    y = kernels.sparse_index_attention(q, k, v, state.selection, state.window, backend)
+    y = kernels.sparse_index_attention(q, k, v, state.selection, state.window, backend, **documents(state))
     return exclude_own(y, v) if exclusive else y
 
 
@@ -113,6 +121,18 @@ def rope_table(positions, base, split=4096):
     return angles.cos(), angles.sin()
 
 
+def document_depthwise(conv, x, positions):
+    """``qwen38.ngram.causal_depthwise`` with taps that never reach before the token's document
+    start (``positions``: (B, T) position within the document): each document as if alone."""
+    dilation, size = conv.dilation[0], conv.kernel_size[0]
+    width = dilation * (size - 1)
+    content, length, weight = F.pad(x, (0, 0, width, 0)), x.size(1), conv.weight[:, 0].float()
+    taps = (torch.where((positions >= (size - 1 - k) * dilation)[..., None],
+                        content[:, k * dilation:k * dilation + length].float() * weight[:, k], 0.)
+            for k in range(size))
+    return sum(taps).to(x.dtype)
+
+
 class NGramBlock(NGram):
     """``NGram`` with its math rearranged for memory traffic; same parameters and outputs.
 
@@ -124,18 +144,35 @@ class NGramBlock(NGram):
     ``ohara.kernels.ngram`` (CUDA, BF16 residual); ``rearranged`` is the same math in torch.
     """
 
-    def forward(self, residual, embeddings, context=None):
+    def forward(self, residual, embeddings, context=None, positions=None):
+        """``positions`` (B, T): each token's position in its packed document (document masking)."""
+        if positions is not None and context is not None and context.size > 1:
+            raise NotImplementedError("document masking is not wired for context parallelism")
         # The reference elsewhere (CPU, FP32, context parallelism's halo exchange): its sqrt(|score|)
         # gate amplifies rounding differences, so CP and single-process runs must share the math.
         if context is not None or not ngram_kernels.supported(residual):
+            if positions is not None:
+                return self.reference(residual, embeddings, positions)
             return super().forward(residual, embeddings, context)
         conv = self.conv
         eps = (self.key_norm.eps, self.query_norm.eps, self.conv_norm.eps)
         return ngram_kernels.ngram_mix(residual, self.key(embeddings), self.value(embeddings),
                                        self.key_norm.weight, self.query_norm.weight, self.conv_norm.weight,
-                                       conv.weight, eps, conv.dilation[0])
+                                       conv.weight, eps, conv.dilation[0], positions)
 
-    def rearranged(self, residual, embeddings):
+    def reference(self, residual, embeddings, positions):
+        """``NGram.forward`` (no context) with the convolution kept inside each document."""
+        cfg = self.cfg
+        key = self.key_norm(self.key(embeddings).unflatten(-1, (cfg.branches, cfg.hidden_size)))
+        query = self.query_norm(residual)
+        score = (key.float() * query.float()).sum(-1, keepdim=True) / math.sqrt(cfg.hidden_size)
+        score = score.sign() * score.abs().clamp_min(1e-6).sqrt()
+        value = self.value(embeddings).unsqueeze(-2) * score.sigmoid().to(residual.dtype)
+        conv_input = self.conv_norm(value).flatten(-2)
+        local = F.silu(document_depthwise(self.conv, conv_input, positions)).reshape_as(value)
+        return (residual.float() + value + local).to(residual.dtype)
+
+    def rearranged(self, residual, embeddings, positions=None):
         """The kernels' math in torch (FP32): the oracle for ``ohara.kernels.ngram``."""
         cfg, conv = self.cfg, self.conv
         branches, dim = cfg.branches, cfg.hidden_size
@@ -151,21 +188,36 @@ class NGramBlock(NGram):
         dilation, size, length = conv.dilation[0], conv.kernel_size[0], value.size(1)
         width = dilation * (size - 1)
         value_pad, scale_pad = F.pad(value, (0, 0, width, 0)), F.pad(scale, (0, 0, width, 0))
-        taps = (value_pad[:, k * dilation:k * dilation + length, None, :]
-                * scale_pad[:, k * dilation:k * dilation + length, :, None] * weight[..., k] for k in range(size))
+        taps = [value_pad[:, k * dilation:k * dilation + length, None, :]
+                * scale_pad[:, k * dilation:k * dilation + length, :, None] * weight[..., k] for k in range(size)]
+        if positions is not None:
+            taps = [torch.where((positions >= (size - 1 - k) * dilation)[..., None, None], tap, 0.)
+                    for k, tap in enumerate(taps)]
         return (r + value.unsqueeze(-2) * gate.unsqueeze(-1) + F.silu(sum(taps))).to(residual.dtype)
 
 
 class Pass:
-    """Per-forward state shared across layers: RoPE table, reusable KV and selection, bridge sources."""
+    """Per-forward state shared across layers: RoPE table, reusable KV and selection, bridge sources.
 
-    def __init__(self, length, device, window, rotary_dim=0, rope_theta=10_000.0, backend="auto", frequencies=None):
+    ``starts`` (B, T) int32 (``kernels.document_starts``) packs documents: positions restart at
+    each document start (per-token RoPE tables of B * T rows) and attention stays inside them.
+    """
+
+    def __init__(self, length, device, window, rotary_dim=0, rope_theta=10_000.0, backend="auto", frequencies=None,
+                 starts=None, long_frequencies=None):
         self.positions = torch.arange(length, device=device)
         self.window, self.rotary_dim, self.backend = window, rotary_dim, backend
+        self.starts = starts
+        self.ends = None if starts is None else kernels.document_ends(starts)
+        self.document_positions = None if starts is None else self.positions - starts
         if rotary_dim:
             if frequencies is None:
                 frequencies = rotary_frequencies(rotary_dim, rope_theta)
-            self.cos, self.sin = rope_table(self.positions, frequencies)
+            table = self.positions if starts is None else self.document_positions.flatten()
+            self.cos, self.sin = rope_table(table, frequencies)
+            # F/G/P layers' table (ABF: HybridConfig.long_rope_theta); the same table when not set
+            self.cos_long, self.sin_long = (self.cos, self.sin) if long_frequencies is None else \
+                rope_table(table, long_frequencies)
         self.kv = None
         self.selection = None
         self.sources = []
@@ -173,7 +225,25 @@ class Pass:
 
     def rope(self, x):
         """Partial RoPE on the first ``rotary_dim`` channels, as ``qwen38.ops.rope``."""
-        return apply_rotary(x, self.cos, self.sin, self.rotary_dim) if self.rotary_dim else x
+        return self._rotate(x, self.cos if self.rotary_dim else None, self.sin if self.rotary_dim else None)
+
+    def rope_long(self, x):
+        """``rope`` with the F/G/P layers' table (ABF base when ``long_rope_theta`` is set)."""
+        return self._rotate(x, self.cos_long if self.rotary_dim else None, self.sin_long if self.rotary_dim else None)
+
+    def _rotate(self, x, cos, sin):
+        if not self.rotary_dim:
+            return x
+        if self.starts is None:
+            return apply_rotary(x, cos, sin, self.rotary_dim)
+        return apply_rotary(x.flatten(0, 1)[None], cos, sin, self.rotary_dim).view(x.shape)
+
+
+def norm_rope(x, weight, state, dim, eps):
+    """``norm_rotary`` with ``state``'s tables (per-token tables under document masking)."""
+    if getattr(state, "starts", None) is None:
+        return norm_rotary(x, weight, state.cos, state.sin, dim, eps)
+    return norm_rotary(x.flatten(0, 1)[None], weight, state.cos, state.sin, dim, eps).view(x.shape)
 
 
 class Attention(nn.Module):
@@ -203,7 +273,7 @@ class Attention(nn.Module):
         k, v = projection(x).chunk(2, -1)
         k, v = (a.unflatten(-1, (-1, self.cfg.head_dim)) for a in (k, v))
         if state is not None:
-            return norm_rotary(k, norm.weight, state.cos, state.sin, self.cfg.rotary_dim, norm.eps), v
+            return norm_rope(k, norm.weight, state, self.cfg.rotary_dim, norm.eps), v
         return norm(k), v
 
     def forward(self, x, state):
@@ -214,11 +284,11 @@ class Attention(nn.Module):
             q, gate = self.q_gate(x).unflatten(-1, (cfg.num_heads, 2 * cfg.head_dim)).chunk(2, -1)
         fuse_rope = cfg.fused_norm_rope and self.kind == "S" and cfg.rotary_dim > 0
         if fuse_rope:
-            q = norm_rotary(q, self.q_norm.weight, state.cos, state.sin, cfg.rotary_dim, self.q_norm.eps)
+            q = norm_rope(q, self.q_norm.weight, state, cfg.rotary_dim, self.q_norm.eps)
             rotate = lambda x: x
         else:
             q = self.q_norm(q)
-            rotate = state.rope
+            rotate = state.rope if self.kind == "S" else state.rope_long  # ABF on F/G/P only
         if self.kind == "S":
             k, v = self._kv(self.kv, self.k_norm, x, state if fuse_rope else None)
             y = window_attention(rotate(q), rotate(k), v, state, self.exclusive)
@@ -241,7 +311,8 @@ class Attention(nn.Module):
             state.kv = (k, v)
             if self.selects:
                 y, lse = causal_attention(q, k, v, state, self.exclusive, return_lse=True)
-                state.selection = kernels.select_topk(q.detach(), k.detach(), cfg.window, cfg.topk, lse=lse)
+                state.selection = kernels.select_topk(q.detach(), k.detach(), cfg.window, cfg.topk, lse=lse,
+                                                      starts=getattr(state, "starts", None))
             else:
                 y = causal_attention(q, k, v, state, self.exclusive)
         y = y * gate.sigmoid()
@@ -483,6 +554,9 @@ class HybridCED(nn.Module):
         # Python floats: the compiled graph sees constants, not a float64 computation.
         with torch.device("cpu"):  # Also under a meta-device build.
             self._rope_frequencies = rotary_frequencies(cfg.rotary_dim, cfg.rope_theta).tolist()
+            long_theta = getattr(cfg, "long_rope_theta", 0.0)
+            self._rope_frequencies_long = (rotary_frequencies(cfg.rotary_dim, long_theta).tolist()
+                                           if long_theta and long_theta != cfg.rope_theta else None)
         self.init_weights()
 
     @torch.no_grad()
@@ -612,7 +686,9 @@ class HybridCED(nn.Module):
             embeddings = embeddings.to(torch.get_autocast_dtype(tokens.device.type))
         residual = embeddings.unsqueeze(-2).expand(-1, -1, cfg.branches, -1)
         lookups = [ngram.lookup(tokens) for ngram in self.ngrams]
-        state = self._pass(tokens.size(1), tokens.device)
+        starts = kernels.document_starts(tokens, cfg.eos_token_id) if cfg.document_mask else None
+        state = self._pass(tokens.size(1), tokens.device, starts)
+        within = {} if starts is None else dict(positions=state.document_positions)
         router_losses, pending = [], None
         for i, layer in enumerate(self.layers):
             readout = i == cfg.encoder_layers and self.encoder_readout is not None
@@ -622,7 +698,7 @@ class HybridCED(nn.Module):
                 state.encoder_output = self.encoder_readout(residual)
             for slot, at in enumerate(cfg.ngram_layers):
                 if at == i + 1:
-                    residual = self.ngrams[slot](residual, lookups[slot])
+                    residual = self.ngrams[slot](residual, lookups[slot], **within)
             # Each layer's last write is fused with the next layer's first read.
             residual, router_loss, pending = layer(residual, state, pending, defer=True)
             router_losses.append(router_loss)
@@ -632,16 +708,23 @@ class HybridCED(nn.Module):
             return Output(self.lm_head(hidden), None, auxiliary)
         loss = self._loss(hidden, targets, loss_chunk_size, ignore_index)
         if self.mtp is not None and self.training and tokens.size(1) > 1:
-            state = self._pass(tokens.size(1) - 1, tokens.device)
+            mtp_targets = targets[:, 1:]
+            if starts is not None:
+                # Position t reads hidden t and token t + 1: ignore it where they straddle documents.
+                mtp_targets = mtp_targets.masked_fill(tokens[:, :-1] == cfg.eos_token_id, ignore_index)
+            state = self._pass(tokens.size(1) - 1, tokens.device, None if starts is None else starts[:, :-1])
             draft, router_loss = self.mtp(hidden[:, :-1], self.embedding(tokens[:, 1:]), state)
-            mtp_loss = self._loss(draft, targets[:, 1:], loss_chunk_size, ignore_index)
+            mtp_loss = self._loss(draft, mtp_targets, loss_chunk_size, ignore_index)
             auxiliary = auxiliary + cfg.mtp_loss_coef * (mtp_loss + cfg.router_aux_coef * router_loss)
         return Output(None, loss + auxiliary, auxiliary)
 
-    def _pass(self, length, device):
+    def _pass(self, length, device, starts=None):
         cfg = self.config
         backend = "torch" if cfg.backend == "torch" or device.type != "cuda" else cfg.attention_backend
-        return Pass(length, device, cfg.window, cfg.rotary_dim, cfg.rope_theta, backend, self._rope_frequencies)
+        if starts is not None:
+            starts = starts.contiguous()
+        return Pass(length, device, cfg.window, cfg.rotary_dim, cfg.rope_theta, backend, self._rope_frequencies,
+                    starts=starts, long_frequencies=self._rope_frequencies_long)
 
     def _loss(self, hidden, targets, loss_chunk_size, ignore_index):
         """Mean cross-entropy; ``loss_chunk_size`` is the smallest row chunk of the fused loss."""

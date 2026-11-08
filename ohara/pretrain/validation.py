@@ -31,8 +31,8 @@ def token_bytes(tokenizer_name, vocab_size):
 
 
 class Validator:
-    def __init__(self, cfg, model_cfg, mesh, seq_len, table=None):
-        self.cfg, self.mesh = cfg, mesh
+    def __init__(self, cfg, model_cfg, mesh, seq_len, table=None, prefix="val"):
+        self.cfg, self.mesh, self.prefix = cfg, mesh, prefix
         manifest = load_manifest(cfg.source)
         names = [n for n in manifest["sources"] if not cfg.sources or n in cfg.sources]
         self.loaders = {}
@@ -78,9 +78,9 @@ class Validator:
         values = sums.tolist()
         metrics = {}
         for (name, _), (nats, tokens, nbytes) in zip(self.loaders.items(), values):
-            metrics[f"val/{name}/loss"] = nats / max(tokens, 1)
-            metrics[f"val/{name}/bpb"] = nats / (math.log(2) * max(nbytes, 1))
+            metrics[f"{self.prefix}/{name}/loss"] = nats / max(tokens, 1)
+            metrics[f"{self.prefix}/{name}/bpb"] = nats / (math.log(2) * max(nbytes, 1))
         total = [sum(v[i] for v in values) for i in range(3)]
-        metrics["val/loss"] = total[0] / max(total[1], 1)
-        metrics["val/bpb"] = total[0] / (math.log(2) * max(total[2], 1))
+        metrics[f"{self.prefix}/loss"] = total[0] / max(total[1], 1)
+        metrics[f"{self.prefix}/bpb"] = total[0] / (math.log(2) * max(total[2], 1))
         return metrics
