@@ -1,0 +1,14 @@
+# Stage 2a: 4k -> 32k context extension of Ohara-D28-A1B (docs/pretrain/stage2.md). 25B tokens at 32k,
+# CP=1 on the model's own forward (fsdp_full_fast: per-block CUDA graphs), micro-batch 1 (32k tokens per
+# GPU, below mid1's 37k), 12.6M-token batch (384 sequences; splits over 16/12/8 nodes, not 18: 384 / 72 GPUs is not whole), 1,986 steps.
+# LR (Marin 67B-A2B cooldown recipe, hot optimizer from mid1's final full checkpoint): 20-step warmup (1%)
+# up to 0.05x the stage-1 peak, never above; constant; linear decay over the last 30% to a floor of 0.02x
+# (final_lr_fraction 0.4), where ctx256k continues without a re-warm.
+# INIT_FROM (written by scripts/long_context/chain.sh): mid1's final full checkpoint (100pct).
+R=/data/users/shubham/ohara-ar/runs/ctx32k; D=/data/users/shubham/ohara-ar/data
+INIT=$(cat $R/INIT_FROM) || { echo "no $R/INIT_FROM"; exit 1; }
+cd $R && exec python3 $R/code/scripts/cluster/supervise.py --run-dir $R --workdir $R/code --name ctx32k \
+  --pool worker-[0-17] --nodes 16 --min-nodes 8 --max-micro-batch 1 --batch-tokens 12582912 --seq-len 32768 \
+  --time 48:00:00 --upsize-after 1800 \
+  --pusher-cmd 'RUN_NAME=ctx32k MODEL_REPO=joey00072/ohara-d28-a1b-ctx32k STATE_REPO= PIN= CODE=/data/users/shubham/ohara-ar/ohara bash /data/users/shubham/ohara-ar/ohara/scripts/launch/hf_pusher.sh' \
+  -- examples/pretrain_hybrid.py --preset fsdp_full_fast --set data.source=$D/ctx32k.json --set data.prefetch=128 --set batch.total_tokens=2.5e10 --set batch.seq_len=32768 --set optim.matrix_lr=3e-3 --set optim.weight_decay=0.1 --set optim.muon_update_scale=moonlight --set optim.adam_matrix_lr=0.004 --set optim.adam_matrix_weight_decay=0.025 --set optim.unembedding_lr=0.008 --set optim.embedding_lr=0.3 --set optim.ngram_weight_decay=0.0 --set optim.grad_clip=0.5 --set optim.momentum_start=0.95 --set optim.momentum=0.95 --set optim.momentum_warmup_steps=0 --set schedule.lr_scale=0.05 --set schedule.warmup_steps=20 --set schedule.decay_fraction=0.3 --set schedule.decay_shape=linear --set schedule.final_lr_fraction=0.4 --set checkpoint.dir=$R/ckpt --set checkpoint.init_from=$INIT --set checkpoint.interval_minutes=30 --set checkpoint.keep_temporary=2 --set checkpoint.every=0 --set checkpoint.keep_last=1 --set checkpoint.milestones=\(0.25\,0.5\,0.75\,1.0\) --set checkpoint.full_milestones=\(\'100pct\'\,\) --set checkpoint.weights_dtype=bf16 --set checkpoint.async_save=False --set logging.wandb_project=ohara-pretrain --set logging.run_name=ctx32k-d28 --set logging.wandb_mode=online --set logging.log_every=10 --set model.overrides.z_loss=1e-4 --set model.overrides.eos_token_id=151643 --set runtime.precision=bf16 --set context.forward=model --set eval.source=$D/val.json --set eval.micro_batch=1 --set eval.every=250 --set bench.enabled=True --set bench.every=500

@@ -1,0 +1,14 @@
+# Stage 2b: 32k -> 256k (docs/pretrain/stage2.md). 35B tokens at 256k with context parallelism 4 (64k tokens
+# per GPU) through ohara.pretrain.long_context.forward (selective recompute, eager: no compile, no CUDA graphs),
+# 12.6M-token batch (48 sequences; 16 sequence readers at 64 GPUs; splits over 16/12/8 nodes, not 18: 48 / 18 CP groups is not whole), 2,781 steps.
+# LR: continues at ctx32k's floor: 10-step warmup (0.4%) to 0.02x the stage-1 peak, constant, then linear
+# decay over the last 30% to a floor of 0.01x (final_lr_fraction 0.5), not 0, so SFT starts without a large re-warm.
+# Top-k of the selecting layers: $R/TOPK if present (default 256, the stage-1 value; see stage2.md).
+R=/data/users/shubham/ohara-ar/runs/ctx256k; D=/data/users/shubham/ohara-ar/data
+INIT=$(cat $R/INIT_FROM) || { echo "no $R/INIT_FROM"; exit 1; }
+TOPK=$(cat $R/TOPK 2>/dev/null || echo 256)
+cd $R && exec python3 $R/code/scripts/cluster/supervise.py --run-dir $R --workdir $R/code --name ctx256k \
+  --pool worker-[0-17] --nodes 16 --min-nodes 8 --max-micro-batch 1 --batch-tokens 12582912 --seq-len 262144 --cp 4 \
+  --time 48:00:00 --upsize-after 1800 \
+  --pusher-cmd 'RUN_NAME=ctx256k MODEL_REPO=joey00072/ohara-d28-a1b-ctx256k STATE_REPO= PIN= CODE=/data/users/shubham/ohara-ar/ohara bash /data/users/shubham/ohara-ar/ohara/scripts/launch/hf_pusher.sh' \
+  -- examples/pretrain_hybrid.py --preset fsdp_full --set parallel.cp=4 --set context.forward=cp --set context.recompute=selective --set context.offload=False --set runtime.compile=none --set runtime.cuda_graphs=False --set data.source=$D/ctx256k.json --set data.prefetch=16 --set batch.total_tokens=3.5e10 --set batch.seq_len=262144 --set optim.matrix_lr=3e-3 --set optim.weight_decay=0.1 --set optim.muon_update_scale=moonlight --set optim.adam_matrix_lr=0.004 --set optim.adam_matrix_weight_decay=0.025 --set optim.unembedding_lr=0.008 --set optim.embedding_lr=0.3 --set optim.ngram_weight_decay=0.0 --set optim.grad_clip=0.5 --set optim.momentum_start=0.95 --set optim.momentum=0.95 --set optim.momentum_warmup_steps=0 --set schedule.lr_scale=0.02 --set schedule.warmup_steps=10 --set schedule.decay_fraction=0.3 --set schedule.decay_shape=linear --set schedule.final_lr_fraction=0.5 --set checkpoint.dir=$R/ckpt --set checkpoint.init_from=$INIT --set checkpoint.interval_minutes=30 --set checkpoint.keep_temporary=2 --set checkpoint.every=0 --set checkpoint.keep_last=1 --set checkpoint.milestones=\(0.25\,0.5\,0.9\,1.0\) --set checkpoint.full_milestones=\(\'pre_decay\'\,\'100pct\'\) --set checkpoint.weights_dtype=bf16 --set checkpoint.async_save=False --set logging.wandb_project=ohara-pretrain --set logging.run_name=ctx256k-d28 --set logging.wandb_mode=online --set logging.log_every=5 --set model.overrides.z_loss=1e-4 --set model.overrides.eos_token_id=151643 --set model.overrides.topk=$TOPK --set runtime.precision=bf16 --set eval.source= --set bench.enabled=False
