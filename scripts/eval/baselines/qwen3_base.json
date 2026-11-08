@@ -1,0 +1,22 @@
+{
+ "_doc": "Reference numbers for the base suite summary (scripts/eval/base_suite.py). Percent. NOT run through our harness: settings differ per row (see 'setting'), so they orient, they do not resolve close calls. Our own runs of the same models (base_suite.py --ckpt hf:Qwen/Qwen3-4B-Base) replace these when present.",
+ "sources": {
+  "report": "Qwen3 Technical Report, arXiv 2505.09388v1, Section 3.3, Tables 6 (8B), 7 (4B), 8 (1.7B)",
+  "lm_eval": "lm-eval on the full datasets, runs/qwen3_base (2026-11-04, deleted with the workspace); docs/OHARA.md benchmark table"
+ },
+ "rows": [
+  {"task": "mmlu_ll", "metric": "acc", "source": "report", "setting": "MMLU 5-shot", "Qwen3-1.7B-Base": 62.63, "Qwen3-4B-Base": 72.99, "Qwen3-8B-Base": 76.89},
+  {"task": "mmlu_pro", "metric": "acc", "source": "report", "setting": "MMLU-Pro 5-shot CoT (ours: 5-shot loglik)", "Qwen3-1.7B-Base": 36.76, "Qwen3-4B-Base": 50.58, "Qwen3-8B-Base": 56.73},
+  {"task": "bbh", "metric": "exact_match", "source": "report", "setting": "BBH 3-shot CoT", "Qwen3-1.7B-Base": 54.47, "Qwen3-4B-Base": 72.59, "Qwen3-8B-Base": 78.40},
+  {"task": "gsm8k", "metric": "acc", "source": "report", "setting": "GSM8K 4-shot CoT (ours: 8-shot CoT)", "Qwen3-1.7B-Base": 75.44, "Qwen3-4B-Base": 87.79, "Qwen3-8B-Base": 89.84},
+  {"task": "math500", "metric": "acc", "source": "report", "setting": "MATH 4-shot CoT, full MATH (ours: MATH-500 4-shot Minerva)", "Qwen3-1.7B-Base": 43.50, "Qwen3-4B-Base": 54.10, "Qwen3-8B-Base": 60.80},
+  {"task": "evalplus", "metric": "avg", "source": "report", "setting": "EvalPlus 0-shot = mean(HumanEval, MBPP, HumanEval+, MBPP+)", "Qwen3-1.7B-Base": 52.70, "Qwen3-4B-Base": 63.53, "Qwen3-8B-Base": 67.65},
+  {"task": "cruxeval", "metric": "pass@1_output", "source": "report", "setting": "CRUX-O 1-shot (ours: 2-shot direct)", "Qwen3-1.7B-Base": 36.40, "Qwen3-4B-Base": 55.00, "Qwen3-8B-Base": 62.00},
+  {"task": "bench", "metric": "hellaswag_0shot/acc_norm", "source": "lm_eval", "setting": "HellaSwag 0-shot, full set", "Qwen3-1.7B-Base": 66.5, "Qwen3-4B-Base": 73.8, "Qwen3-8B-Base": 78.7},
+  {"task": "bench", "metric": "arc_easy_10shot/acc_norm", "source": "lm_eval", "setting": "ARC-E 10-shot, full set", "Qwen3-1.7B-Base": 82.1, "Qwen3-4B-Base": 86.3, "Qwen3-8B-Base": 88.2},
+  {"task": "bench", "metric": "arc_challenge_10shot/acc_norm", "source": "lm_eval", "setting": "ARC-C 10-shot, full set", "Qwen3-1.7B-Base": 54.1, "Qwen3-4B-Base": 64.1, "Qwen3-8B-Base": 67.7},
+  {"task": "bench", "metric": "piqa_10shot/acc_norm", "source": "lm_eval", "setting": "PIQA 10-shot, full set", "Qwen3-1.7B-Base": 76.4, "Qwen3-4B-Base": 79.8, "Qwen3-8B-Base": 82.0},
+  {"task": "bench", "metric": "winogrande_0shot/acc", "source": "lm_eval", "setting": "WinoGrande 0-shot, full set", "Qwen3-1.7B-Base": 64.4, "Qwen3-4B-Base": 71.1, "Qwen3-8B-Base": 72.0},
+  {"task": "bench", "metric": "boolq_10shot/acc", "source": "lm_eval", "setting": "BoolQ 10-shot, full set", "Qwen3-1.7B-Base": 82.5, "Qwen3-4B-Base": 86.4, "Qwen3-8B-Base": 88.2}
+ ]
+}
