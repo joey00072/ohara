@@ -347,6 +347,7 @@ class Engine:
                                                               if repetition_penalty is None else repetition_penalty),
                                      loop_guard=bool(self.default_loop_guard if loop_guard is None else loop_guard)))
         for request in requests:
+            request.future.request = request  # live streaming reads request.generated (chat_stream)
             if request.max_new_tokens <= 0:
                 request.future.set_result(Generation([], "", "length", len(request.prompt), 0,
                                                      [] if request.logprobs else None))
@@ -802,6 +803,73 @@ def chat_completion(engine, body):
                       "completion_tokens_details": {"reasoning_tokens": reasoning_tokens}}}
 
 
+def chat_stream(engine, body, poll=0.05):
+    """Live token streaming for one chat completion (``stream: true``, n=1): yields OpenAI
+    ``chat.completion.chunk`` dicts with ``reasoning_content`` / ``content`` deltas as tokens are
+    generated, then a final chunk (finish_reason, tool_calls) and a usage chunk."""
+    messages = _messages(body["messages"])
+    tools = body.get("tools") or None
+    if body.get("tool_choice") == "none":
+        tools = None
+    reasoning = _reasoning(body)
+    prompt = engine.tokenizer.encode(qwen3_chat.generation_prompt(messages, tools, reasoning=reasoning),
+                                     add_special_tokens=False)
+    kwargs = _sampling(body, engine, len(prompt), None)
+    seed = kwargs.pop("seed")
+    future = engine.submit([prompt], seed=[seed], **kwargs)[0]
+    request = getattr(future, "request", None)
+    # The prompt ends inside an open <think> block (thinking modes) or after a closed one (off).
+    last_think = max((i for i, t in enumerate(prompt) if t == qwen3_chat.THINK), default=-1)
+    last_end = max((i for i, t in enumerate(prompt) if t == qwen3_chat.THINK_END), default=-1)
+    prompt_thinking = last_think > last_end
+    head = {"id": f"chatcmpl-{uuid.uuid4().hex}", "object": "chat.completion.chunk", "created": int(time.time()),
+            "model": body.get("model") or engine.name}
+    sent = {"reasoning_content": "", "content": ""}
+
+    def split(ids):
+        ids = [t for t in ids if t not in qwen3_chat.STOP_IDS]
+        if qwen3_chat.THINK_END in ids:
+            k = ids.index(qwen3_chat.THINK_END)
+            think, answer = ids[:k], ids[k + 1:]
+        elif prompt_thinking or qwen3_chat.THINK in ids:
+            think, answer = ids, []
+        else:
+            think, answer = [], ids
+        decode = lambda part: engine.tokenizer.decode(  # noqa: E731
+            [t for t in part if t not in (qwen3_chat.THINK, qwen3_chat.THINK_END)], skip_special_tokens=False)
+        return {"reasoning_content": decode(think).lstrip("\n") if think else "",
+                "content": decode(answer).lstrip("\n") if answer else ""}
+
+    def deltas(ids, final=False):
+        out = {}
+        for key, text in split(ids).items():
+            # hold back a possibly incomplete multi-byte character until the next poll
+            if not final and text.endswith("�"):
+                text = text.rstrip("�")
+            if len(text) > len(sent[key]) and text.startswith(sent[key]):
+                out[key] = text[len(sent[key]):]
+                sent[key] = text
+        return out
+
+    yield {**head, "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}]}
+    while not future.done():
+        if request is not None:
+            delta = deltas(list(request.generated))
+            if delta:
+                yield {**head, "choices": [{"index": 0, "delta": delta, "finish_reason": None}]}
+        time.sleep(poll)
+    generation = future.result()
+    reply = Engine.reply(generation)
+    delta = deltas(list(generation.token_ids), final=True)
+    if reply.get("tool_calls"):
+        delta["tool_calls"] = [dict(c, index=i) for i, c in enumerate(reply["tool_calls"])]
+    yield {**head, "choices": [{"index": 0, "delta": delta, "finish_reason": reply["finish_reason"]}]}
+    yield {**head, "choices": [], "usage": {
+        "prompt_tokens": len(prompt), "completion_tokens": generation.completion_tokens,
+        "total_tokens": len(prompt) + generation.completion_tokens,
+        "completion_tokens_details": {"reasoning_tokens": reply["usage"]["reasoning_tokens"]}}}
+
+
 def _prompts(raw, tokenizer):
     """OpenAI ``prompt``: a string, a token list, or a list of either."""
     if isinstance(raw, str):
@@ -907,6 +975,23 @@ def make_handler(engine):
             self.wfile.flush()
             self.close_connection = True
 
+        def _stream_live(self, chunks):
+            """Server-sent events written as they are produced (chat_stream)."""
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            try:
+                for chunk in chunks:
+                    self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+                    self.wfile.flush()
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                pass  # client went away; the request finishes in the background
+            self.close_connection = True
+
         def do_GET(self):  # noqa: N802
             path = self.path.split("?")[0].rstrip("/")
             if path in ("/v1/models", "/models"):
@@ -928,6 +1013,9 @@ def make_handler(engine):
             try:
                 length = int(self.headers.get("Content-Length") or 0)
                 body = json.loads(self.rfile.read(length) or b"{}")
+                if body.get("stream") and routes[path] is chat_completion and int(body.get("n") or 1) == 1:
+                    self._stream_live(chat_stream(engine, body))
+                    return
                 response = routes[path](engine, body)
             except (ValueError, KeyError, TypeError, NotImplementedError) as error:
                 self._send(400, {"error": {"message": f"{type(error).__name__}: {error}",

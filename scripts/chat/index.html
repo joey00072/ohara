@@ -1,0 +1,157 @@
+<!doctype html><html lang="en" class="h-full"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Ohara</title>
+<script src="https://cdn.tailwindcss.com?plugins=typography"></script>
+<script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+<script>tailwind.config={darkMode:'media',theme:{extend:{fontFamily:{sans:['Inter','ui-sans-serif','system-ui','sans-serif']}}}}</script>
+<link rel="preconnect" href="https://rsms.me/"><link rel="stylesheet" href="https://rsms.me/inter/inter.css">
+<style>
+.cursor>:last-child:after,.cursor:empty:after{content:"";display:inline-block;width:.5em;height:1em;margin-left:2px;vertical-align:-2px;border-radius:2px;background:currentColor;opacity:.35;animation:b 1s steps(1) infinite}
+@keyframes b{50%{opacity:0}}
+.prose :where(code):not(pre code){padding:.1em .35em;border-radius:.35rem;background:rgba(127,127,127,.15);font-weight:500}
+.prose :where(code):not(pre code):before,.prose :where(code):not(pre code):after{content:none}
+.prose pre{border-radius:.75rem}
+::-webkit-scrollbar{width:8px}::-webkit-scrollbar-thumb{background:rgba(127,127,127,.25);border-radius:8px}
+</style>
+</head>
+<body class="h-full bg-white text-zinc-900 antialiased dark:bg-[#0b0b0c] dark:text-zinc-100">
+<div class="flex h-full flex-col">
+
+ <!-- top bar: name left, two icons right -->
+ <header class="flex items-center justify-between px-4 py-3 sm:px-6">
+  <div class="flex items-center gap-2 text-[15px] font-medium tracking-tight">
+   <span id="dot" class="h-2 w-2 rounded-full bg-zinc-400"></span>Ohara
+  </div>
+  <div class="flex items-center gap-1">
+   <button id="newchat" title="New chat" class="rounded-lg p-2 text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 dark:hover:bg-zinc-800 dark:hover:text-zinc-100">
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg></button>
+   <button id="gear" title="Settings" class="rounded-lg p-2 text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 dark:hover:bg-zinc-800 dark:hover:text-zinc-100">
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg></button>
+  </div>
+ </header>
+
+ <!-- settings popover -->
+ <div id="panel" class="pointer-events-none fixed right-4 top-14 z-20 w-72 origin-top-right scale-95 rounded-2xl border border-zinc-200 bg-white/95 p-4 opacity-0 shadow-xl backdrop-blur transition dark:border-zinc-800 dark:bg-zinc-900/95">
+  <div class="mb-3 text-xs font-medium uppercase tracking-wider text-zinc-400">Settings</div>
+  <div class="space-y-4 text-sm">
+   <div><div class="mb-1.5 text-zinc-500">Thinking</div>
+    <div id="eff" class="grid grid-cols-4 gap-1 rounded-xl bg-zinc-100 p-1 dark:bg-zinc-800">
+     <button data-v="off">Off</button><button data-v="low">Low</button><button data-v="medium">Med</button><button data-v="high">High</button></div></div>
+   <label class="block"><div class="mb-1.5 flex justify-between text-zinc-500"><span>Max tokens</span><span id="mtv"></span></div>
+    <input id="mt" type="range" min="1024" max="32768" step="1024" class="w-full accent-zinc-900 dark:accent-zinc-100"></label>
+   <label class="block"><div class="mb-1.5 text-zinc-500">System prompt</div>
+    <textarea id="sys" rows="3" placeholder="Optional" class="w-full resize-none rounded-xl border border-zinc-200 bg-transparent px-3 py-2 outline-none focus:border-zinc-400 dark:border-zinc-700"></textarea></label>
+   <label class="flex items-center justify-between text-zinc-500"><span>Show stats</span><input id="stats" type="checkbox" class="h-4 w-4 accent-zinc-900 dark:accent-zinc-100"></label>
+   <div class="border-t border-zinc-200 pt-3 text-xs text-zinc-400 dark:border-zinc-800">Ohara-D28-A1B · SFT · 24B MoE / ~1B active<br><span id="ctx">checking…</span></div>
+  </div>
+ </div>
+
+ <!-- messages -->
+ <main id="log" class="flex-1 overflow-y-auto">
+  <div id="msgs" class="mx-auto w-full max-w-2xl space-y-8 px-4 pb-8 pt-4 sm:px-6"></div>
+  <div id="empty" class="mx-auto flex h-[60%] max-w-2xl flex-col items-center justify-center px-6 text-center">
+   <div class="text-2xl font-medium tracking-tight text-zinc-800 dark:text-zinc-200">What can I help with?</div>
+   <div class="mt-6 flex flex-wrap justify-center gap-2 text-sm">
+    <button class="sug rounded-full border border-zinc-200 px-3 py-1.5 text-zinc-600 hover:bg-zinc-50 dark:border-zinc-800 dark:text-zinc-400 dark:hover:bg-zinc-900">Solve x² − 5x + 6 = 0</button>
+    <button class="sug rounded-full border border-zinc-200 px-3 py-1.5 text-zinc-600 hover:bg-zinc-50 dark:border-zinc-800 dark:text-zinc-400 dark:hover:bg-zinc-900">Write a binary search in Python</button>
+    <button class="sug rounded-full border border-zinc-200 px-3 py-1.5 text-zinc-600 hover:bg-zinc-50 dark:border-zinc-800 dark:text-zinc-400 dark:hover:bg-zinc-900">Explain mixture-of-experts simply</button>
+   </div>
+  </div>
+ </main>
+
+ <!-- composer -->
+ <footer class="px-4 pb-4 sm:px-6" style="padding-bottom:max(1rem,env(safe-area-inset-bottom))">
+  <form id="f" class="mx-auto flex w-full max-w-2xl items-end gap-2 rounded-3xl border border-zinc-200 bg-white px-4 py-2.5 shadow-sm focus-within:border-zinc-300 dark:border-zinc-800 dark:bg-zinc-900 dark:focus-within:border-zinc-700">
+   <textarea id="q" rows="1" placeholder="Message Ohara" class="max-h-48 flex-1 resize-none bg-transparent py-1.5 text-[15px] outline-none placeholder:text-zinc-400"></textarea>
+   <span id="effchip" class="mb-1.5 hidden select-none rounded-full bg-zinc-100 px-2 py-0.5 text-[11px] text-zinc-500 dark:bg-zinc-800 sm:inline"></span>
+   <button id="send" title="Send" class="mb-0.5 grid h-8 w-8 shrink-0 place-items-center rounded-full bg-zinc-900 text-white transition disabled:opacity-25 dark:bg-zinc-100 dark:text-zinc-900">
+    <svg id="icoSend" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
+    <svg id="icoStop" class="hidden" width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>
+   </button>
+  </form>
+ </footer>
+</div>
+
+<script>
+const $=id=>document.getElementById(id), log=$("log"), msgs=$("msgs"), q=$("q");
+const S=Object.assign({eff:"medium",mt:16384,sys:"",stats:false},JSON.parse(localStorage.ohara||"{}"));
+const save=()=>localStorage.ohara=JSON.stringify(S);
+let hist=[], ctrl=null;
+
+// settings UI
+function paintEff(){for(const b of $("eff").children){const on=b.dataset.v===S.eff;
+ b.className="rounded-lg py-1 text-xs font-medium transition "+(on?"bg-white text-zinc-900 shadow-sm dark:bg-zinc-950 dark:text-zinc-100":"text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200");}
+ $("effchip").textContent=S.eff==="off"?"no thinking":"thinking: "+S.eff;}
+for(const b of $("eff").children)b.onclick=()=>{S.eff=b.dataset.v;save();paintEff()};
+$("mt").value=S.mt;$("mtv").textContent=(S.mt/1024)+"k";
+$("mt").oninput=e=>{S.mt=+e.target.value;$("mtv").textContent=(S.mt/1024)+"k";save()};
+$("sys").value=S.sys;$("sys").oninput=e=>{S.sys=e.target.value;save()};
+$("stats").checked=S.stats;$("stats").onchange=e=>{S.stats=e.target.checked;save();document.querySelectorAll(".meta").forEach(m=>m.classList.toggle("hidden",!S.stats))};
+paintEff();
+const panel=$("panel");let open=false;
+const toggle=v=>{open=v??!open;panel.classList.toggle("opacity-0",!open);panel.classList.toggle("scale-95",!open);panel.classList.toggle("pointer-events-none",!open)};
+$("gear").onclick=e=>{e.stopPropagation();toggle()};
+document.addEventListener("click",e=>{if(open&&!panel.contains(e.target))toggle(false)});
+document.addEventListener("keydown",e=>{if(e.key==="Escape")toggle(false)});
+
+fetch("/v1/models").then(r=>r.json()).then(j=>{$("dot").className="h-2 w-2 rounded-full bg-emerald-500";$("ctx").textContent="online · context "+(j.data[0].max_model_len/1024|0)+"k tokens"})
+ .catch(()=>{$("dot").className="h-2 w-2 rounded-full bg-red-500";$("ctx").textContent="offline"});
+
+const md=t=>{try{return marked.parse(t,{breaks:true})}catch{return t}};
+const nearBottom=()=>log.scrollHeight-log.scrollTop-log.clientHeight<120;
+const bottom=(force)=>{if(force||nearBottom())log.scrollTop=log.scrollHeight};
+q.addEventListener("input",()=>{q.style.height="auto";q.style.height=Math.min(q.scrollHeight,192)+"px"});
+q.addEventListener("keydown",e=>{if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();$("f").requestSubmit()}});
+document.querySelectorAll(".sug").forEach(b=>b.onclick=()=>{q.value=b.textContent;$("f").requestSubmit()});
+$("newchat").onclick=()=>{if(ctrl)ctrl.abort();hist=[];msgs.innerHTML="";$("empty").classList.remove("hidden");q.focus()};
+
+function addUser(text){const w=document.createElement("div");w.className="flex justify-end";
+ w.innerHTML='<div class="max-w-[85%] whitespace-pre-wrap rounded-3xl bg-zinc-100 px-4 py-2.5 text-[15px] dark:bg-zinc-800/80"></div>';
+ w.firstChild.textContent=text;msgs.appendChild(w);}
+function addBot(){const w=document.createElement("div");w.className="group";w.innerHTML=
+ '<button class="think mb-2 hidden items-center gap-1.5 text-sm text-zinc-400 hover:text-zinc-600 dark:hover:text-zinc-300">'+
+  '<svg class="chev transition" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M9 6l6 6-6 6"/></svg>'+
+  '<span class="lbl">Thinking</span></button>'+
+ '<div class="tt mb-3 hidden whitespace-pre-wrap border-l-2 border-zinc-200 pl-3 text-sm leading-relaxed text-zinc-400 dark:border-zinc-800"></div>'+
+ '<div class="ans cursor prose prose-zinc max-w-none text-[15px] leading-7 dark:prose-invert prose-pre:bg-zinc-950 prose-pre:text-zinc-100 dark:prose-pre:bg-zinc-900"></div>'+
+ '<div class="meta mt-2 text-xs text-zinc-400 '+(S.stats?"":"hidden")+'"></div>';
+ msgs.appendChild(w);
+ const btn=w.querySelector(".think"),tt=w.querySelector(".tt"),chev=w.querySelector(".chev");
+ let shown=false;const set=v=>{shown=v;tt.classList.toggle("hidden",!v);chev.style.transform=v?"rotate(90deg)":""};
+ btn.onclick=()=>set(!shown);
+ return {w,btn,tt,set,lbl:w.querySelector(".lbl"),ans:w.querySelector(".ans"),meta:w.querySelector(".meta")};}
+
+function busy(on){$("icoSend").classList.toggle("hidden",on);$("icoStop").classList.toggle("hidden",!on)}
+$("f").onsubmit=async e=>{
+ e.preventDefault();
+ if(ctrl){ctrl.abort();return}
+ const text=q.value.trim();if(!text)return;q.value="";q.style.height="auto";
+ $("empty").classList.add("hidden");addUser(text);hist.push({role:"user",content:text});
+ const eff=S.eff,think=eff!=="off",b=addBot();bottom(true);
+ if(think){b.btn.classList.remove("hidden");b.btn.classList.add("flex");b.set(true);}
+ let content="",reasoning="",t0=performance.now(),tFirst=null,usage=null;
+ ctrl=new AbortController();busy(true);
+ const messages=(S.sys.trim()?[{role:"system",content:S.sys.trim()}]:[]).concat(hist);
+ try{
+  const r=await fetch("/v1/chat/completions",{method:"POST",signal:ctrl.signal,headers:{"Content-Type":"application/json"},
+   body:JSON.stringify({model:"ohara-d28-a1b-sft",messages,stream:true,reasoning:eff,presence_penalty:1.0,
+    temperature:think?0.6:0.7,top_p:think?0.95:0.8,max_tokens:S.mt})});
+  const rd=r.body.getReader(),dec=new TextDecoder();let buf="";
+  for(;;){const {value,done}=await rd.read();if(done)break;buf+=dec.decode(value,{stream:true});
+   let i;while((i=buf.indexOf("\n"))>=0){const line=buf.slice(0,i).trim();buf=buf.slice(i+1);
+    if(!line.startsWith("data:"))continue;const data=line.slice(5).trim();if(data==="[DONE]")continue;
+    let j;try{j=JSON.parse(data)}catch{continue}
+    if(j.usage)usage=j.usage;const c=(j.choices||[])[0];if(!c)continue;const d=c.delta||{};
+    if(d.reasoning_content){tFirst??=performance.now();reasoning+=d.reasoning_content;b.tt.textContent=reasoning;b.lbl.textContent="Thinking…"}
+    if(d.content){tFirst??=performance.now();if(!content&&think){b.set(false)}
+     content+=d.content;b.ans.innerHTML=md(content)}
+    if(think&&content)b.lbl.textContent="Thought for "+((performance.now()-t0)/1000).toFixed(0)+"s";
+    bottom()}}
+ }catch(err){b.ans.insertAdjacentHTML("beforeend",err.name==="AbortError"?'<p class="text-zinc-400 text-sm">Stopped</p>':'<p class="text-red-500 text-sm">Error: '+err+'</p>')}
+ b.ans.classList.remove("cursor");ctrl=null;busy(false);
+ const secs=(performance.now()-t0)/1000;
+ if(think&&!content)b.lbl.textContent="Thought for "+secs.toFixed(0)+"s";
+ if(usage){const tok=usage.completion_tokens;b.meta.textContent=tok+" tokens · "+(usage.completion_tokens_details?.reasoning_tokens||0)+" thinking · "+secs.toFixed(1)+"s · "+(tok/Math.max(secs-((tFirst||t0)-t0)/1000,.01)).toFixed(0)+" tok/s"}
+ hist.push({role:"assistant",content});q.focus()};
+q.focus();
+</script></body></html>
