@@ -1,0 +1,122 @@
+{
+ "root": "/data/users/shubham/ohara-ar/sft-prep/s1",
+ "sources": {
+  "math_v2": [
+   "math_v2/part-000"
+  ],
+  "math_v2_nothink": [
+   "math_v2_nothink/part-000"
+  ],
+  "math_v4": [
+   "math_v4/part-000"
+  ],
+  "cp_python": [
+   "cp_python/part-000"
+  ],
+  "cp_cpp": [
+   "cp_cpp/part-000"
+  ],
+  "code_nothink": [
+   "code_nothink/part-000"
+  ],
+  "rstar_code": [
+   "rstar_code/part-000"
+  ],
+  "synthetic1_code": [
+   "synthetic1_code/part-000"
+  ],
+  "oswe": [
+   "oswe/part-000"
+  ],
+  "swe_v3": [
+   "swe_v3/part-000"
+  ],
+  "swe_v35": [
+   "swe_v35/part-000"
+  ],
+  "swe_nebius": [
+   "swe_nebius/part-000"
+  ],
+  "swe_smith_kwai": [
+   "swe_smith_kwai/part-000"
+  ],
+  "terminal": [
+   "terminal/part-000"
+  ],
+  "ot_agent": [
+   "ot_agent/part-000"
+  ],
+  "opencode": [
+   "opencode/part-000"
+  ],
+  "agentic_v4": [
+   "agentic_v4/part-000"
+  ],
+  "toucan_sft": [
+   "toucan_sft/part-000"
+  ],
+  "ultradata_agent": [
+   "ultradata_agent/part-000"
+  ],
+  "agentic_v2_search": [
+   "agentic_v2_search/part-000"
+  ],
+  "ifchat_v3": [
+   "ifchat_v3/part-000"
+  ],
+  "dolci_instruct": [
+   "dolci_instruct/part-000"
+  ],
+  "science_v2": [
+   "science_v2/part-000"
+  ],
+  "safety_v2": [
+   "safety_v2/part-000"
+  ],
+  "ml_nemotron": [
+   "ml_nemotron/part-000"
+  ],
+  "ml_aya": [
+   "ml_aya/part-000"
+  ],
+  "budget_trunc": [
+   "budget_trunc/part-000"
+  ]
+ },
+ "phases": [
+  {
+   "start_tokens": 0,
+   "weights": {
+    "agentic_v2_search": 0.00233577,
+    "agentic_v4": 0.03205128,
+    "budget_trunc": 0.01923077,
+    "code_nothink": 0.00961538,
+    "cp_cpp": 0.00961538,
+    "cp_python": 0.16025641,
+    "dolci_instruct": 0.02564103,
+    "ifchat_v3": 0.08334568,
+    "math_v2": 0.15064103,
+    "math_v2_nothink": 0.03205128,
+    "math_v4": 0.07371795,
+    "ml_aya": 0.00319278,
+    "ml_nemotron": 0.0224359,
+    "opencode": 0.01282051,
+    "oswe": 0.12703673,
+    "ot_agent": 0.01923077,
+    "rstar_code": 0.03525641,
+    "safety_v2": 0.00641026,
+    "science_v2": 0.03846154,
+    "swe_nebius": 0.00194087,
+    "swe_smith_kwai": 0.01282051,
+    "swe_v3": 0.02564103,
+    "swe_v35": 0.00330201,
+    "synthetic1_code": 0.01923077,
+    "terminal": 0.03205128,
+    "toucan_sft": 0.0224359,
+    "ultradata_agent": 0.01923077
+   }
+  }
+ ],
+ "row_len": 32768,
+ "stage_tokens": 13600000000
+}

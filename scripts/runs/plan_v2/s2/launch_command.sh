@@ -1,0 +1,13 @@
+R=/data/users/shubham/ohara-ar/runs/s2
+O=/data/users/shubham/ohara-ar
+# Plan v2 S2 (docs/pretrain/plan_v2.md §3, §6): 100B at 8k, constant LR (global WSD: 210B, decay over the last 110B),
+# branched from stage-1 pre_decay (step 29669) with its optimizer state, no warmup.
+# Batch 6,291,456 = 768 x 8k, micro 6 (micro 7 at 7,340,032 OOMed in the smoke test, P12); the global schedule
+# keeps 7,340,032-token global steps, so each S2 step is 0.857 of one; 1e11 tokens = 15,894 steps.
+# POOL: start on the nodes free of other jobs; widen it (and restart the supervisor) when the Eval nodes free up.
+POOL=${POOL:-worker-[0-3,5,7-17]}
+cd $R && exec python3 $R/code/scripts/cluster/supervise.py --run-dir $R --workdir $R/code --name s2 \
+  --pool "$POOL" --nodes 16 --min-nodes 8 --max-micro-batch 6 --batch-tokens 6291456 --seq-len 8192 \
+  --time 48:00:00 --upsize-after 1800 \
+  --pusher-cmd "RUN_NAME=s2 MODEL_REPO=joey00072/ohara-d28-a1b-s2 STATE_REPO= PIN= CODE=$R/code bash $R/code/scripts/launch/hf_pusher.sh" \
+  -- examples/pretrain_hybrid.py --preset fsdp_full_fast --set data.source=$O/data/v2-s2.json --set batch.total_tokens=1e11 --set batch.seq_len=8192 --set optim.matrix_lr=3e-3 --set optim.weight_decay=0.1 --set optim.muon_update_scale=moonlight --set optim.adam_matrix_lr=0.004 --set optim.adam_matrix_weight_decay=0.025 --set optim.unembedding_lr=0.008 --set optim.embedding_lr=0.3 --set optim.ngram_weight_decay=0.0 --set optim.grad_clip=0.5 --set optim.momentum_start=0.95 --set optim.momentum=0.95 --set optim.momentum_warmup_steps=0 --set schedule.warmup_steps=0 --set schedule.decay_shape=1-sqrt --set schedule.final_lr_fraction=0.05 --set schedule.decay_fraction=0.5238 --set schedule.global_total_steps=28610 --set schedule.global_step_tokens=7340032 --set schedule.step_offset=0 --set checkpoint.dir=$R/ckpt --set checkpoint.init_from=$O/runs/stage1/ckpt/step_00029669 --set checkpoint.interval_minutes=15 --set checkpoint.keep_temporary=2 --set checkpoint.every=0 --set checkpoint.keep_last=1 --set checkpoint.milestones=\(0.25\,0.5\,0.75\,1.0\) --set checkpoint.full_milestones=\(\'50pct\'\,\'100pct\'\) --set checkpoint.weights_dtype=bf16 --set logging.wandb_project=ohara-pretrain --set logging.run_name=s2-d28 --set logging.wandb_mode=online --set logging.log_every=10 --set model.overrides.z_loss=1e-4 --set model.overrides.eos_token_id=151643 --set runtime.precision=fp8_head --set checkpoint.async_save=False --set eval.source=$O/data/val.json --set eval.seq_len=4096 --set eval.extra_seq_lens=\(8192\,\) --set bench.enabled=True --set bench.every=1000 --set data.prefetch=512

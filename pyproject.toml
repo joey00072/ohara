@@ -57,7 +57,9 @@ line-length = 100
 target-version = "py311"
 # experiments/ holds frozen per-paper research snapshots. They are meant to be
 # read and copied as-is, so they are not held to the library's lint rules.
-extend-exclude = ["experiments"]
+# scripts/runs/ holds verbatim copies of the launch / orchestration files a run
+# actually used (reproducibility records), so it is excluded for the same reason.
+extend-exclude = ["experiments", "scripts/runs"]
 
 [tool.ruff.lint]
 preview = true

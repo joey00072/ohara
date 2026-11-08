@@ -1,0 +1,30 @@
+{
+ "root": "/data/users/shubham/ohara-ar/sft-prep/sft2",
+ "sources": {
+  "replay": [
+   "replay/part-000"
+  ],
+  "tools": [
+   "tools/part-000"
+  ],
+  "chat_if": [
+   "chat_if/part-000"
+  ],
+  "nothink_mc": [
+   "nothink_mc/part-000"
+  ]
+ },
+ "phases": [
+  {
+   "start_tokens": 0,
+   "weights": {
+    "chat_if": 0.25104844,
+    "nothink_mc": 0.10326563,
+    "replay": 0.41233827,
+    "tools": 0.23334766
+   }
+  }
+ ],
+ "row_len": 32768,
+ "stage_tokens": 1750000000
+}

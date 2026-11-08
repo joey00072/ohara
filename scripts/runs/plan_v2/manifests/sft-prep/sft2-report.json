@@ -1,0 +1,382 @@
+{
+ "targets": {
+  "replay": {
+   "agentic_v2_search": 1635039.0,
+   "agentic_v4": 22435896.0,
+   "budget_trunc": 13461539.0,
+   "cascade_code": 26923078.0,
+   "code_nothink": 6730766.0,
+   "coderforge": 8974357.0,
+   "cp_cpp": 6730766.0,
+   "cp_python": 34986798.0,
+   "dolci_instruct": 17948721.0,
+   "dolci_think_python": 25590131.0,
+   "dolci_tool_use": 6730766.0,
+   "ifchat_v3": 38149671.0,
+   "magpie_coder": 6730766.0,
+   "math_v2": 105448721.0,
+   "math_v2_nothink": 22435896.0,
+   "math_v4": 51602565.0,
+   "ml_aya": 2234946.0,
+   "ml_nemotron": 15705130.000000002,
+   "oci_nothink": 17948721.0,
+   "opencode": 8974357.0,
+   "oswe": 73220588.0,
+   "ot_agent": 13461539.0,
+   "rstar_code": 24679487.0,
+   "safety_v2": 4487182.0,
+   "science_v2": 26923078.0,
+   "smoltalk2": 13461539.0,
+   "smoltalk2_ml": 6730766.0,
+   "swe_nebius": 1358609.0,
+   "swe_smith_kwai": 8974357.0,
+   "swe_v3": 17948721.0,
+   "swe_v35": 2311407.0,
+   "synthetic1_code": 13461539.0,
+   "terminal": 22435896.0,
+   "toucan_sft": 15705130.000000002,
+   "ultradata_agent": 13461539.0
+  },
+  "tools": {
+   "agentic_v4": 196875000.0,
+   "dolci_tool_use": 175000000.0,
+   "toucan_sft": 65625000.0
+  },
+  "chat_if": {
+   "ifchat_v3": 175000000.0,
+   "dolci_instruct": 109375000.0,
+   "smoltalk2": 65625000.0,
+   "smoltalk2_ml": 35000000.0,
+   "safety_v2": 30625000.000000004,
+   "ml_aya": 21875000.0
+  },
+  "nothink_mc": {
+   "math_v2_nothink": 87500000.0,
+   "code_nothink": 35000000.0,
+   "oci_nothink": 35000000.0,
+   "magpie_coder": 17500000.0
+  }
+ },
+ "streams": {
+  "replay": {
+   "conversations": 299304,
+   "tokens": 698776822,
+   "rows": 21326,
+   "by_source": {
+    "agentic_v2_search": 86,
+    "agentic_v4": 4949,
+    "budget_trunc": 4932,
+    "cascade_code": 4911,
+    "code_nothink": 8545,
+    "coderforge": 347,
+    "cp_cpp": 1210,
+    "cp_python": 6176,
+    "dolci_instruct": 28606,
+    "dolci_think_python": 6356,
+    "dolci_tool_use": 3041,
+    "ifchat_v3": 22182,
+    "magpie_coder": 11665,
+    "math_v2": 33074,
+    "math_v2_nothink": 23544,
+    "math_v4": 11626,
+    "ml_aya": 4191,
+    "ml_nemotron": 9258,
+    "oci_nothink": 41019,
+    "opencode": 682,
+    "oswe": 4656,
+    "ot_agent": 1314,
+    "rstar_code": 3215,
+    "safety_v2": 8200,
+    "science_v2": 23852,
+    "smoltalk2": 11968,
+    "smoltalk2_ml": 5894,
+    "swe_smith_kwai": 699,
+    "swe_v3": 1004,
+    "swe_v35": 94,
+    "synthetic1_code": 2161,
+    "terminal": 2669,
+    "toucan_sft": 6134,
+    "ultradata_agent": 1044
+   }
+  },
+  "tools": {
+   "conversations": 125579,
+   "tokens": 395447008,
+   "rows": 12073,
+   "by_source": {
+    "agentic_v4": 43294,
+    "dolci_tool_use": 57228,
+    "toucan_sft": 25057
+   }
+  },
+  "chat_if": {
+   "conversations": 445294,
+   "tokens": 425443964,
+   "rows": 12984,
+   "by_source": {
+    "ifchat_v3": 104983,
+    "dolci_instruct": 174664,
+    "smoltalk2": 59056,
+    "smoltalk2_ml": 31895,
+    "safety_v2": 56560,
+    "ml_aya": 18136
+   }
+  },
+  "nothink_mc": {
+   "conversations": 246343,
+   "tokens": 175001040,
+   "rows": 5341,
+   "by_source": {
+    "math_v2_nothink": 91749,
+    "code_nothink": 44304,
+    "oci_nothink": 80005,
+    "magpie_coder": 30285
+   }
+  }
+ },
+ "filters": {
+  "agentic_v2_search": {
+   "loop": 2,
+   "replay_kept": 86,
+   "replay_tokens": 1641423
+  },
+  "agentic_v4": {
+   "loop": 1237,
+   "prose_only_tool": 643,
+   "replay_kept": 4949,
+   "replay_tokens": 22436147,
+   "decontam": 1,
+   "tools_kept": 43294,
+   "tools_tokens": 196878185
+  },
+  "budget_trunc": {
+   "decontam": 16,
+   "loop": 63,
+   "replay_kept": 4932,
+   "replay_tokens": 13464553
+  },
+  "cascade_code": {
+   "loop": 252,
+   "decontam": 25,
+   "replay_kept": 4911,
+   "replay_tokens": 26924886
+  },
+  "code_nothink": {
+   "loop": 188,
+   "decontam": 137,
+   "replay_kept": 8545,
+   "replay_tokens": 6732444,
+   "nothink_mc_kept": 44304,
+   "nothink_mc_tokens": 35000052
+  },
+  "coderforge": {
+   "loop": 1640,
+   "decontam": 2,
+   "replay_kept": 347,
+   "replay_tokens": 8992018
+  },
+  "cp_cpp": {
+   "decontam": 7,
+   "loop": 41,
+   "replay_kept": 1210,
+   "replay_tokens": 6735967
+  },
+  "cp_python": {
+   "loop": 181,
+   "decontam": 25,
+   "replay_kept": 6176,
+   "replay_tokens": 34989075
+  },
+  "dolci_instruct": {
+   "loop": 1221,
+   "decontam": 178,
+   "replay_kept": 28606,
+   "replay_tokens": 17949113,
+   "chat_if_kept": 174664,
+   "chat_if_tokens": 109375146
+  },
+  "dolci_think_python": {
+   "loop": 194,
+   "decontam": 11,
+   "replay_kept": 6356,
+   "replay_tokens": 25600524
+  },
+  "dolci_tool_use": {
+   "prose_only_tool": 5565,
+   "loop": 2006,
+   "replay_kept": 3041,
+   "replay_tokens": 6733258,
+   "tools_kept": 57228,
+   "tools_tokens": 134741169
+  },
+  "ifchat_v3": {
+   "loop": 1880,
+   "decontam": 50,
+   "replay_kept": 22182,
+   "replay_tokens": 38149726,
+   "tag_not_off_low": 10587,
+   "chat_if_kept": 104983,
+   "chat_if_tokens": 175002303
+  },
+  "magpie_coder": {
+   "loop": 143,
+   "decontam": 45,
+   "replay_kept": 11665,
+   "replay_tokens": 6731477,
+   "nothink_mc_kept": 30285,
+   "nothink_mc_tokens": 17500088
+  },
+  "math_v2": {
+   "loop": 636,
+   "decontam": 155,
+   "replay_kept": 33074,
+   "replay_tokens": 105448820
+  },
+  "math_v2_nothink": {
+   "decontam": 276,
+   "loop": 313,
+   "replay_kept": 23544,
+   "replay_tokens": 22436185,
+   "nothink_mc_kept": 91749,
+   "nothink_mc_tokens": 87500418
+  },
+  "math_v4": {
+   "loop": 1471,
+   "decontam": 33,
+   "replay_kept": 11626,
+   "replay_tokens": 51609281
+  },
+  "ml_aya": {
+   "loop": 238,
+   "replay_kept": 4191,
+   "replay_tokens": 2235236,
+   "chat_if_kept": 18136,
+   "chat_if_tokens": 9814384
+  },
+  "ml_nemotron": {
+   "loop": 202,
+   "replay_kept": 9258,
+   "replay_tokens": 15705757
+  },
+  "oci_nothink": {
+   "loop": 71,
+   "decontam": 18,
+   "replay_kept": 41019,
+   "replay_tokens": 17949265,
+   "nothink_mc_kept": 80005,
+   "nothink_mc_tokens": 35000482
+  },
+  "opencode": {
+   "loop": 1044,
+   "prose_only_tool": 225,
+   "replay_kept": 682,
+   "replay_tokens": 8985432
+  },
+  "oswe": {
+   "loop": 2453,
+   "decontam": 13,
+   "replay_kept": 4656,
+   "replay_tokens": 73223324
+  },
+  "ot_agent": {
+   "loop": 554,
+   "decontam": 54,
+   "replay_kept": 1314,
+   "replay_tokens": 13466238
+  },
+  "rstar_code": {
+   "decontam": 25,
+   "loop": 60,
+   "replay_kept": 3215,
+   "replay_tokens": 24685248
+  },
+  "safety_v2": {
+   "loop": 26,
+   "replay_kept": 8200,
+   "replay_tokens": 4487488,
+   "chat_if_kept": 56560,
+   "chat_if_tokens": 30625128
+  },
+  "science_v2": {
+   "loop": 107,
+   "decontam": 2,
+   "replay_kept": 23852,
+   "replay_tokens": 26923344
+  },
+  "smoltalk2": {
+   "decontam": 37,
+   "loop": 407,
+   "replay_kept": 11968,
+   "replay_tokens": 13461673,
+   "tag_not_off_low": 295,
+   "chat_if_kept": 59056,
+   "chat_if_tokens": 65625213
+  },
+  "smoltalk2_ml": {
+   "decontam": 14,
+   "loop": 46,
+   "replay_kept": 5894,
+   "replay_tokens": 6732352,
+   "tag_not_off_low": 2138,
+   "chat_if_kept": 31895,
+   "chat_if_tokens": 35001790
+  },
+  "swe_nebius": {
+   "loop": 231,
+   "replay_kept": 0,
+   "replay_tokens": 0
+  },
+  "swe_smith_kwai": {
+   "loop": 1069,
+   "decontam": 7,
+   "replay_kept": 699,
+   "replay_tokens": 8983114
+  },
+  "swe_v3": {
+   "loop": 2769,
+   "prose_only_tool": 112,
+   "decontam": 1,
+   "replay_kept": 1004,
+   "replay_tokens": 17963811
+  },
+  "swe_v35": {
+   "loop": 76,
+   "replay_kept": 94,
+   "replay_tokens": 2316370
+  },
+  "synthetic1_code": {
+   "loop": 50,
+   "decontam": 2,
+   "replay_kept": 2161,
+   "replay_tokens": 13463153
+  },
+  "terminal": {
+   "loop": 526,
+   "decontam": 2,
+   "replay_kept": 2669,
+   "replay_tokens": 22437554
+  },
+  "toucan_sft": {
+   "prose_only_tool": 31327,
+   "loop": 762,
+   "decontam": 39,
+   "replay_kept": 6134,
+   "replay_tokens": 15714539,
+   "tools_kept": 25057,
+   "tools_tokens": 63827654
+  },
+  "ultradata_agent": {
+   "loop": 102,
+   "prose_only_tool": 225,
+   "replay_kept": 1044,
+   "replay_tokens": 13468027
+  }
+ },
+ "weights": {
+  "replay": 0.4123382739922389,
+  "tools": 0.23334766065568655,
+  "chat_if": 0.2510484381752665,
+  "nothink_mc": 0.10326562717680804
+ },
+ "dropped": {}
+}

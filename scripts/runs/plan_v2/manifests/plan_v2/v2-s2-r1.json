@@ -1,0 +1,134 @@
+{
+ "root": "/data/users/shubham/ohara-ar/data/tokens",
+ "sources": {
+  "dclm": [
+   "dclm/mid1-000",
+   "dclm/v2-001",
+   "dclm/v2-002",
+   "dclm/v2-003"
+  ],
+  "fineweb_edu": [
+   "fineweb_edu/mid1-000",
+   "fineweb_edu/v2-001",
+   "fineweb_edu/v2-002"
+  ],
+  "stack_edu": [
+   "stack_edu_dedup/part-000",
+   "stack_edu/v2-001"
+  ],
+  "code_web": [
+   "code_web/mid1-000",
+   "code_web/v2-001"
+  ],
+  "finemath": [
+   "finemath/mid1-000",
+   "finemath/v2-001"
+  ],
+  "megamath_web_pro": [
+   "megamath_web_pro/mid1-000"
+  ],
+  "finemath_4plus": [
+   "finemath_4plus/mid1-000"
+  ],
+  "pdfs": [
+   "pdfs_dedup/part-000",
+   "pdfs/v2-001"
+  ],
+  "stackexchange": [
+   "stackexchange/mid1-000",
+   "stackexchange/v2-001"
+  ],
+  "pes2o": [
+   "pes2o/mid1-000",
+   "pes2o/v2-001"
+  ],
+  "arxiv": [
+   "arxiv_dedup/part-000"
+  ],
+  "books": [
+   "books/mid1-000",
+   "books/v2-001"
+  ],
+  "wiki": [
+   "wiki_dedup/part-000"
+  ],
+  "dolmino_qa": [
+   "dolmino_qa/d1-000",
+   "dolmino_qa/d2-000"
+  ],
+  "dolmino_math": [
+   "dolmino_math/d1-000",
+   "dolmino_math/d2-000"
+  ],
+  "dolmino_code": [
+   "dolmino_code/d1-000",
+   "dolmino_code/d2-000"
+  ],
+  "dolmino_web": [
+   "dolmino_web/d1-000",
+   "dolmino_web/d2-000"
+  ],
+  "dolmino_reason": [
+   "dolmino_reason/d1-000",
+   "dolmino_reason/d2-000"
+  ],
+  "swallow_code_v2": [
+   "swallow_code_v2/v2-001"
+  ],
+  "swallow_math_v2": [
+   "swallow_math_v2/v2-001"
+  ]
+ },
+ "phases": [
+  {
+   "start_tokens": 0,
+   "weights": {
+    "dclm": 0.23,
+    "fineweb_edu": 0.22,
+    "stack_edu": 0.135,
+    "code_web": 0.03,
+    "finemath": 0.04,
+    "megamath_web_pro": 0.025,
+    "finemath_4plus": 0.02,
+    "pdfs": 0.035,
+    "stackexchange": 0.025,
+    "pes2o": 0.015,
+    "arxiv": 0.01,
+    "books": 0.01,
+    "wiki": 0.005,
+    "dolmino_qa": 0.05,
+    "dolmino_math": 0.055,
+    "dolmino_code": 0.055,
+    "dolmino_web": 0.025,
+    "dolmino_reason": 0.015
+   }
+  },
+  {
+   "start_tokens": 40000000000,
+   "weights": {
+    "dclm": 0.23,
+    "fineweb_edu": 0.22,
+    "stack_edu": 0.135,
+    "code_web": 0.03,
+    "finemath": 0.04,
+    "megamath_web_pro": 0.025,
+    "finemath_4plus": 0.02,
+    "pdfs": 0.035,
+    "stackexchange": 0.025,
+    "pes2o": 0.015,
+    "arxiv": 0.01,
+    "books": 0.01,
+    "wiki": 0.005,
+    "dolmino_qa": 0.05,
+    "dolmino_math": 0.035,
+    "dolmino_code": 0.035,
+    "dolmino_web": 0.025,
+    "dolmino_reason": 0.015,
+    "swallow_code_v2": 0.02,
+    "swallow_math_v2": 0.02
+   }
+  }
+ ],
+ "exclude": "/data/users/shubham/ohara-ar/plan_v2/s2/r1/v2-s2-r1.exclude.json",
+ "plan": "plan_v2 s2"
+}

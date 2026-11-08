@@ -1,0 +1,62 @@
+{
+ "root": "/data/users/shubham/ohara-ar/sft-prep/s2",
+ "sources": {
+  "agentic_v4": [
+   "agentic_v4/part-000"
+  ],
+  "lc_transduction": [
+   "lc_transduction/part-000"
+  ],
+  "opencode": [
+   "opencode/part-000"
+  ],
+  "oswe": [
+   "oswe/part-000"
+  ],
+  "swe_nebius": [
+   "swe_nebius/part-000"
+  ],
+  "swe_smith_kwai": [
+   "swe_smith_kwai/part-000"
+  ],
+  "swe_v3": [
+   "swe_v3/part-000"
+  ],
+  "swe_v35": [
+   "swe_v35/part-000"
+  ],
+  "terminal": [
+   "terminal/part-000"
+  ],
+  "toucan_sft": [
+   "toucan_sft/part-000"
+  ],
+  "ultradata_agent": [
+   "ultradata_agent/part-000"
+  ],
+  "replay": [
+   "replay/part-000"
+  ]
+ },
+ "phases": [
+  {
+   "start_tokens": 0,
+   "weights": {
+    "agentic_v4": 0.01808168,
+    "lc_transduction": 0.01867654,
+    "opencode": 0.0043794,
+    "oswe": 0.02372259,
+    "replay": 0.66685812,
+    "swe_nebius": 0.01477918,
+    "swe_smith_kwai": 0.00061537,
+    "swe_v3": 0.14296117,
+    "swe_v35": 0.00732293,
+    "terminal": 0.00285122,
+    "toucan_sft": 0.00066665,
+    "ultradata_agent": 0.09908515
+   }
+  }
+ ],
+ "row_len": 131072,
+ "stage_tokens": 2400000000
+}

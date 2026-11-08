@@ -1,0 +1,718 @@
+{
+ "agent_swe": {
+  "files": 484,
+  "gb": 97.9394649,
+  "val": [],
+  "s1_tokens": 0,
+  "k_est": null,
+  "k_safe": null,
+  "mid1_back": 484,
+  "mid1_files": 0,
+  "mid_range": [
+   0,
+   484
+  ],
+  "mid_files": 484,
+  "mid_tokens_est": null,
+  "tokens_per_byte": null,
+  "part_tokens": {
+   "part-000": 9501774839
+  },
+  "other_front_parts": {},
+  "repos": [
+   [
+    "nvidia/Open-SWE-Traces",
+    "4fa4c2ae9afc6b397bc50391d43450c79993c138"
+   ]
+  ]
+ },
+ "agent_swe_x": {
+  "files": 45,
+  "gb": 7.417712839,
+  "val": [],
+  "s1_tokens": 0,
+  "k_est": null,
+  "k_safe": null,
+  "mid1_back": 45,
+  "mid1_files": 0,
+  "mid_range": [
+   0,
+   45
+  ],
+  "mid_files": 45,
+  "mid_tokens_est": null,
+  "tokens_per_byte": null,
+  "part_tokens": {
+   "part-000": 1127691627
+  },
+  "other_front_parts": {},
+  "repos": [
+   [
+    "SWE-bench/SWE-smith-trajectories",
+    "08e109b4a59eaeebf80e4675cd125d42e7ac99a4"
+   ],
+   [
+    "nebius/SWE-agent-trajectories",
+    "68195a1450865274106246d0d0296a1d6807b88e"
+   ],
+   [
+    "nebius/SWE-rebench-openhands-trajectories",
+    "35455389ab51bf5e2306bfd436ef72d0f98bf882"
+   ]
+  ]
+ },
+ "arxiv": {
+  "files": 20,
+  "gb": 22.376390133,
+  "val": [
+   0
+  ],
+  "s1_tokens": 37876822016,
+  "k_est": 17,
+  "k_safe": 20,
+  "mid1_back": 12,
+  "mid1_files": 3,
+  "mid_range": [
+   20,
+   12
+  ],
+  "mid_files": 0,
+  "mid_tokens_est": 0.0,
+  "tokens_per_byte": 2.213585855907974,
+  "part_tokens": {
+   "mid1-000": 2855837458,
+   "val": 20068948
+  },
+  "other_front_parts": {},
+  "repos": [
+   [
+    "allenai/dolma3_mix-6T",
+    "689a3ea2d8217e64d73a5058913fa43ad15e81aa"
+   ]
+  ]
+ },
+ "arxiv_long": {
+  "files": 100,
+  "gb": 25.594515553,
+  "val": [],
+  "s1_tokens": 0,
+  "k_est": null,
+  "k_safe": null,
+  "mid1_back": 100,
+  "mid1_files": 0,
+  "mid_range": [
+   0,
+   100
+  ],
+  "mid_files": 100,
+  "mid_tokens_est": null,
+  "tokens_per_byte": null,
+  "part_tokens": {
+   "part-000": 0
+  },
+  "other_front_parts": {},
+  "repos": [
+   [
+    "EleutherAI/proof-pile-2",
+    "901a9273a770e9d4138c5ddd91802f9c5c6cdc4b"
+   ]
+  ]
+ },
+ "books": {
+  "files": 41,
+  "gb": 24.213718191,
+  "val": [
+   0
+  ],
+  "s1_tokens": 6713192448,
+  "k_est": 19,
+  "k_safe": 23,
+  "mid1_back": 38,
+  "mid1_files": 3,
+  "mid_range": [
+   23,
+   38
+  ],
+  "mid_files": 15,
+  "mid_tokens_est": 5808165044.762409,
+  "tokens_per_byte": 0.6494200499884447,
+  "part_tokens": {
+   "mid1-000": 1151090045,
+   "val": 21184977
+  },
+  "other_front_parts": {},
+  "repos": [
+   [
+    "common-pile/pre_1929_books_filtered",
+    "23f9d96dbb1db3324bbc9fbfe1f8299cc799c4d1"
+   ],
+   [
+    "common-pile/project_gutenberg_filtered",
+    "3cdf6879c807f4e4e063f2ceb23bc268d8c29ab7"
+   ]
+  ]
+ },
+ "code_web": {
+  "files": 510,
+  "gb": 147.948949488,
+  "val": [
+   0
+  ],
+  "s1_tokens": 6267580416,
+  "k_est": 64,
+  "k_safe": 76,
+  "mid1_back": 478,
+  "mid1_files": 32,
+  "mid_range": [
+   76,
+   478
+  ],
+  "mid_files": 402,
+  "mid_tokens_est": 39985763006.32885,
+  "tokens_per_byte": 0.3428731709383951,
+  "part_tokens": {
+   "mid1-000": 3181548997,
+   "val": 20029699
+  },
+  "other_front_parts": {},
+  "repos": [
+   [
+    "OpenCoder-LLM/opc-fineweb-code-corpus",
+    "9e8e48e666c226294d6f9e6c2e13f2c84c1c06f3"
+   ]
+  ]
+ },
+ "dclm": {
+  "files": 2790,
+  "gb": 721.695266627,
+  "val": [
+   0
+  ],
+  "s1_tokens": 93530882048,
+  "k_est": 700,
+  "k_safe": 840,
+  "mid1_back": 2730,
+  "mid1_files": 60,
+  "mid_range": [
+   840,
+   2730
+  ],
+  "mid_files": 1890,
+  "mid_tokens_est": 253338093902.60007,
+  "tokens_per_byte": 0.5183692651511957,
+  "part_tokens": {
+   "mid1-000": 8096821911,
+   "val": 20416488
+  },
+  "other_front_parts": {},
+  "repos": [
+   [
+    "mlfoundations/dclm-baseline-1.0",
+    "a3b142c183aebe5af344955ae20836eb34dcf69b"
+   ]
+  ]
+ },
+ "dolmino": {
+  "files": 71124,
+  "gb": 162.680671836,
+  "val": [
+   0,
+   1,
+   2,
+   3,
+   4,
+   5,
+   6,
+   7,
+   8,
+   9,
+   10,
+   11,
+   12,
+   13,
+   14,
+   15,
+   16,
+   17,
+   18,
+   19,
+   20,
+   21,
+   22,
+   23,
+   24,
+   25,
+   26,
+   27,
+   28,
+   29,
+   30,
+   31,
+   32,
+   33,
+   34,
+   35,
+   36,
+   37,
+   38,
+   39,
+   40,
+   41,
+   42,
+   43,
+   44,
+   45
+  ],
+  "s1_tokens": 14790037504,
+  "k_est": 11482,
+  "k_safe": 13778,
+  "mid1_back": 61529,
+  "mid1_files": 9595,
+  "mid_range": [
+   13778,
+   61529
+  ],
+  "mid_files": 47751,
+  "mid_tokens_est": 63216637450.96204,
+  "tokens_per_byte": 0.576014616876667,
+  "part_tokens": {
+   "mid1-000": 12403197064,
+   "val": 33807063
+  },
+  "other_front_parts": {},
+  "repos": [
+   [
+    "allenai/dolma3_dolmino_mix-100B-1125",
+    "f23aa129fda8335ba9760057bcc1f0c02f3d068b"
+   ]
+  ]
+ },
+ "dolmino_i2": {
+  "files": 71125,
+  "gb": 177.197943468,
+  "val": [
+   0,
+   1,
+   2,
+   3,
+   4,
+   5,
+   6,
+   7,
+   8,
+   9,
+   10,
+   11,
+   12,
+   13,
+   14,
+   15,
+   16,
+   17,
+   18,
+   19,
+   20,
+   21,
+   22,
+   23,
+   24,
+   25,
+   26,
+   27,
+   28,
+   29,
+   30,
+   31
+  ],
+  "s1_tokens": 0,
+  "k_est": null,
+  "k_safe": null,
+  "mid1_back": 50173,
+  "mid1_files": 20952,
+  "mid_range": [
+   32,
+   50173
+  ],
+  "mid_files": 50141,
+  "mid_tokens_est": 73103920393.18607,
+  "tokens_per_byte": 0.587276771986564,
+  "part_tokens": {
+   "mid1-000": 30930500419,
+   "val": 37378599
+  },
+  "other_front_parts": {},
+  "repos": [
+   [
+    "allenai/dolma3_dolmino_mix-100B-1125",
+    "f23aa129fda8335ba9760057bcc1f0c02f3d068b"
+   ]
+  ]
+ },
+ "finemath": {
+  "files": 128,
+  "gb": 65.039196945,
+  "val": [
+   0
+  ],
+  "s1_tokens": 14476206080,
+  "k_est": 51,
+  "k_safe": 61,
+  "mid1_back": 112,
+  "mid1_files": 16,
+  "mid_range": [
+   61,
+   112
+  ],
+  "mid_files": 51,
+  "mid_tokens_est": 14879985500.409794,
+  "tokens_per_byte": 0.5736630651493555,
+  "part_tokens": {
+   "mid1-000": 4672410829,
+   "val": 20286687
+  },
+  "other_front_parts": {},
+  "repos": [
+   [
+    "HuggingFaceTB/finemath",
+    "e92b25a616738fe95dc186b64dfb19f9c8525594"
+   ]
+  ]
+ },
+ "finemath_4plus": {
+  "files": 64,
+  "gb": 18.365184633,
+  "val": [
+   0
+  ],
+  "s1_tokens": 3453329408,
+  "k_est": 23,
+  "k_safe": 27,
+  "mid1_back": 19,
+  "mid1_files": 45,
+  "mid_range": [
+   27,
+   19
+  ],
+  "mid_files": 0,
+  "mid_tokens_est": 0.0,
+  "tokens_per_byte": 0.5504145479165744,
+  "part_tokens": {
+   "mid1-000": 7103225859,
+   "val": 20210675
+  },
+  "other_front_parts": {},
+  "repos": [
+   [
+    "HuggingFaceTB/finemath",
+    "e92b25a616738fe95dc186b64dfb19f9c8525594"
+   ]
+  ]
+ },
+ "fineweb_edu": {
+  "files": 472,
+  "gb": 998.102051512,
+  "val": [
+   0
+  ],
+  "s1_tokens": 77431033856,
+  "k_est": 107,
+  "k_safe": 128,
+  "mid1_back": 459,
+  "mid1_files": 13,
+  "mid_range": [
+   128,
+   459
+  ],
+  "mid_files": 331,
+  "mid_tokens_est": 244466615120.86182,
+  "tokens_per_byte": 0.34834619753694024,
+  "part_tokens": {
+   "mid1-000": 9743764549,
+   "val": 20258504
+  },
+  "other_front_parts": {},
+  "repos": [
+   [
+    "HuggingFaceFW/fineweb-edu",
+    "87f09149ef4734204d70ed1d046ddc9ca3f2b8f9"
+   ]
+  ]
+ },
+ "longmino_128k": {
+  "files": 10943,
+  "gb": 192.501368593,
+  "val": [],
+  "s1_tokens": 0,
+  "k_est": null,
+  "k_safe": null,
+  "mid1_back": 10943,
+  "mid1_files": 0,
+  "mid_range": [
+   0,
+   10943
+  ],
+  "mid_files": 10943,
+  "mid_tokens_est": null,
+  "tokens_per_byte": null,
+  "part_tokens": {
+   "part-000": 5011571079
+  },
+  "other_front_parts": {
+   "part-000": [
+    0,
+    347
+   ]
+  },
+  "repos": [
+   [
+    "allenai/dolma3_longmino_pool",
+    "564e991b38d7114db554b608a256b7e027a027a1"
+   ]
+  ]
+ },
+ "longmino_256k": {
+  "files": 8223,
+  "gb": 61.410903769,
+  "val": [],
+  "s1_tokens": 0,
+  "k_est": null,
+  "k_safe": null,
+  "mid1_back": 8223,
+  "mid1_files": 0,
+  "mid_range": [
+   0,
+   8223
+  ],
+  "mid_files": 8223,
+  "mid_tokens_est": null,
+  "tokens_per_byte": null,
+  "part_tokens": {
+   "part-000": 7502098810
+  },
+  "other_front_parts": {
+   "part-000": [
+    0,
+    1109
+   ]
+  },
+  "repos": [
+   [
+    "allenai/dolma3_longmino_pool",
+    "564e991b38d7114db554b608a256b7e027a027a1"
+   ]
+  ]
+ },
+ "longmino_32k": {
+  "files": 10948,
+  "gb": 277.405610483,
+  "val": [],
+  "s1_tokens": 0,
+  "k_est": null,
+  "k_safe": null,
+  "mid1_back": 10948,
+  "mid1_files": 0,
+  "mid_range": [
+   0,
+   10948
+  ],
+  "mid_files": 10948,
+  "mid_tokens_est": null,
+  "tokens_per_byte": null,
+  "part_tokens": {
+   "part-000": 4519913210
+  },
+  "other_front_parts": {
+   "part-000": [
+    0,
+    243
+   ]
+  },
+  "repos": [
+   [
+    "allenai/dolma3_longmino_pool",
+    "564e991b38d7114db554b608a256b7e027a027a1"
+   ]
+  ]
+ },
+ "megamath_web_pro": {
+  "files": 100,
+  "gb": 55.965774046,
+  "val": [
+   0
+  ],
+  "s1_tokens": 10015956992,
+  "k_est": 78,
+  "k_safe": 93,
+  "mid1_back": 62,
+  "mid1_files": 38,
+  "mid_range": [
+   93,
+   62
+  ],
+  "mid_files": 0,
+  "mid_tokens_est": 0.0,
+  "tokens_per_byte": 0.24028071726751574,
+  "part_tokens": {
+   "mid1-000": 5323833622,
+   "val": 20260737
+  },
+  "other_front_parts": {},
+  "repos": [
+   [
+    "IFM/MegaMath",
+    "3cbc64616594d6bc8759abaa0b2a71858f880f0d"
+   ]
+  ]
+ },
+ "pdfs": {
+  "files": 24807,
+  "gb": 821.069781702,
+  "val": [
+   0,
+   1
+  ],
+  "s1_tokens": 16102379520,
+  "k_est": 532,
+  "k_safe": 638,
+  "mid1_back": 24669,
+  "mid1_files": 138,
+  "mid_range": [
+   638,
+   24669
+  ],
+  "mid_files": 24031,
+  "mid_tokens_est": 728987169489.6307,
+  "tokens_per_byte": 0.9165232716263386,
+  "part_tokens": {
+   "mid1-000": 4160238117,
+   "val": 42686748
+  },
+  "other_front_parts": {},
+  "repos": [
+   [
+    "allenai/dolma3_mix-6T",
+    "689a3ea2d8217e64d73a5058913fa43ad15e81aa"
+   ]
+  ]
+ },
+ "pes2o": {
+  "files": 20,
+  "gb": 86.57236989,
+  "val": [
+   0
+  ],
+  "s1_tokens": 24048574464,
+  "k_est": 11,
+  "k_safe": 15,
+  "mid1_back": 19,
+  "mid1_files": 1,
+  "mid_range": [
+   15,
+   19
+  ],
+  "mid_files": 4,
+  "mid_tokens_est": 12249985316.157635,
+  "tokens_per_byte": 0.536191746117264,
+  "part_tokens": {
+   "mid1-000": 845035438,
+   "val": 20042184
+  },
+  "other_front_parts": {},
+  "repos": [
+   [
+    "allenai/peS2o",
+    "636a503e44a3ca1b58e01fb61eab0825cd574de0"
+   ]
+  ]
+ },
+ "stack_edu": {
+  "files": 1978,
+  "gb": 174.441013376,
+  "val": [
+   0
+  ],
+  "s1_tokens": 47502258176,
+  "k_est": 245,
+  "k_safe": 294,
+  "mid1_back": 1813,
+  "mid1_files": 165,
+  "mid_range": [
+   294,
+   1813
+  ],
+  "mid_files": 1519,
+  "mid_tokens_est": 309467738511.9943,
+  "tokens_per_byte": 2.2999769878422427,
+  "part_tokens": {
+   "mid1-000": 33641450418,
+   "val": 20011776
+  },
+  "other_front_parts": {},
+  "repos": [
+   [
+    "allenai/dolma3_mix-6T",
+    "689a3ea2d8217e64d73a5058913fa43ad15e81aa"
+   ]
+  ]
+ },
+ "stackexchange": {
+  "files": 44,
+  "gb": 34.925448353,
+  "val": [
+   0
+  ],
+  "s1_tokens": 9815957504,
+  "k_est": 20,
+  "k_safe": 24,
+  "mid1_back": 34,
+  "mid1_files": 10,
+  "mid_range": [
+   24,
+   34
+  ],
+  "mid_files": 10,
+  "mid_tokens_est": 4785221174.44849,
+  "tokens_per_byte": 0.6402990910967044,
+  "part_tokens": {
+   "mid1-000": 5015005073,
+   "val": 20054445
+  },
+  "other_front_parts": {},
+  "repos": [
+   [
+    "common-pile/stackexchange_filtered",
+    "c0ac7373830c688a43fc12d1988c4b19ccd884ab"
+   ]
+  ]
+ },
+ "wiki": {
+  "files": 42,
+  "gb": 4.103306664,
+  "val": [
+   0
+  ],
+  "s1_tokens": 2509385728,
+  "k_est": 41,
+  "k_safe": 42,
+  "mid1_back": 28,
+  "mid1_files": 14,
+  "mid_range": [
+   42,
+   28
+  ],
+  "mid_files": 0,
+  "mid_tokens_est": 0.0,
+  "tokens_per_byte": 0.6581358189750807,
+  "part_tokens": {
+   "mid1-000": 902021807,
+   "val": 20101140
+  },
+  "other_front_parts": {},
+  "repos": [
+   [
+    "allenai/dolma3_mix-6T",
+    "689a3ea2d8217e64d73a5058913fa43ad15e81aa"
+   ]
+  ]
+ }
+}
