@@ -34,6 +34,15 @@ def _contract(loader, *, gradient_accumulation_steps, data_rank, data_world_size
     dataset = loader.dataset
     if not hasattr(dataset, "_resume_identity"):
         source = getattr(dataset, "bin_path", getattr(dataset, "dataset_name", None))
+        # A checkpoint can precede the first read. Resolve the same local split
+        # on capture and restore instead of hashing the entire corpus directory.
+        if (
+            hasattr(dataset, "_load_stream")
+            and not hasattr(dataset, "_source_files")
+            and source is not None
+            and Path(source).expanduser().exists()
+        ):
+            dataset._load_stream()
         if hasattr(dataset, "_source_files"):
             source_identity = [_file_identity(path) for path in dataset._source_files]
         elif source is not None:
@@ -136,9 +145,6 @@ def restore_input_state(loader, state, *, gradient_accumulation_steps, data_rank
         )
     if not state.get("resumable"):
         raise ValueError(state.get("reason", "checkpoint input is not exactly resumable"))
-    if hasattr(loader.dataset, "_load_stream"):
-        # Resolve the same local split files before validating their identity.
-        loader.dataset._load_stream()
     current = _contract(
         loader,
         gradient_accumulation_steps=gradient_accumulation_steps,

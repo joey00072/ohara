@@ -91,6 +91,53 @@ class CountingTokenizer:
         return [int(text)] * 7
 
 
+@pytest.mark.parametrize("rank", [0, 1])
+def test_chained_stream_resume_keeps_source_cursor_while_draining_packed_tokens(tmp_path, rank):
+    (tmp_path / "train.jsonl").write_text("".join('{"text":"%s"}\n' % i for i in range(1, 13)))
+    layout = dict(ARGS, data_rank=rank, data_world_size=2)
+
+    def make():
+        dataset = StreamingTextDataset(
+            str(tmp_path), CountingTokenizer(), split="train", max_length=3,
+            data_rank=rank, data_world_size=2,
+        )
+        return DataLoader(dataset, batch_size=1)
+
+    original = make()
+    live = iter(original)
+    next(live)  # Half of the first document remains in the packer.
+    resumed = make()
+    restore_input_state(resumed, capture_input_state(original, **layout), **layout)
+    torch.testing.assert_close(next(iter(resumed)), next(live))
+    assert resumed.dataset.tokenizer.calls == 0
+
+    # HF has not read a new row yet. A second resume must still start at row two.
+    restarted = make()
+    restore_input_state(restarted, capture_input_state(resumed, **layout), **layout)
+    restored = iter(restarted)
+    for _ in range(14):  # Cross a repeat boundary on both ranks.
+        torch.testing.assert_close(next(restored), next(live))
+
+
+def test_local_stream_resume_before_first_batch_tracks_only_the_selected_split(tmp_path):
+    (tmp_path / "train.jsonl").write_text('{"text":"3"}\n')
+
+    def make():
+        return DataLoader(StreamingTextDataset(
+            str(tmp_path), CountingTokenizer(), split="train", max_length=3,
+        ))
+
+    original = make()
+    saved = capture_input_state(original, **ARGS)
+    (tmp_path / "validation.jsonl").write_text('{"text":"7"}\n')
+    resumed = make()
+    restore_input_state(resumed, saved, **ARGS)
+    torch.testing.assert_close(next(iter(resumed)), next(iter(original)))
+    (tmp_path / "train.jsonl").write_text('{"text":"8"}\n')
+    with pytest.raises(ValueError, match="identity"):
+        restore_input_state(make(), saved, **ARGS)
+
+
 def test_real_hf_cursor_preserves_shuffle_packing_and_epoch_without_tokenizing_history(tmp_path):
     (tmp_path / "train.jsonl").write_text("".join('{"text":"%s"}\n' % i for i in range(1, 12)))
 

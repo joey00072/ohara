@@ -280,6 +280,9 @@ class StreamingTextDataset(DataParallelIterableDataset, IterableDataset):
         block_size = self.max_length + 1
         while True:
             source_iter = iter(base_stream)
+            # HF applies load_state_dict lazily on the first read. A checkpoint
+            # while draining packed leftovers must retain the restored cursor.
+            source_state = restored["source"] if restored else None
             source_done = restored["source_done"] if restored else False
             yielded_document = restored["yielded_document"] if restored else False
             document_index = restored["document_index"] if restored else 0
@@ -291,9 +294,11 @@ class StreamingTextDataset(DataParallelIterableDataset, IterableDataset):
                     block = torch.tensor(token_buffer[buffer_start:buffer_start + block_size], dtype=torch.long)
                     buffer_start += block_size
                     if hasattr(base_stream, "state_dict"):
+                        if source_state is None:
+                            source_state = copy.deepcopy(base_stream.state_dict())
                         self._iterator_state = {
                             "version": 1, "epoch": epoch,
-                            "source": copy.deepcopy(base_stream.state_dict()),
+                            "source": source_state,
                             "source_done": source_done, "document_index": document_index,
                             "yielded_document": yielded_document,
                             "token_buffer": token_buffer, "buffer_start": buffer_start,
@@ -316,6 +321,7 @@ class StreamingTextDataset(DataParallelIterableDataset, IterableDataset):
                     except StopIteration:
                         source_done = True
                         break
+                    source_state = None
                     selected = document_index % num_shards == shard_id
                     document_index += 1
                     if selected:
