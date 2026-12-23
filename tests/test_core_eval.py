@@ -7,6 +7,7 @@ import torch
 import yaml
 
 from ohara.core_eval import (
+    batch_sequences_mc,
     evaluate_core_from_bundle,
     evaluate_task,
     render_prompts_lm,
@@ -95,6 +96,42 @@ class CoreEvalTests(unittest.TestCase):
         }
         score = evaluate_task(self.model, self.tokenizer, data, self.device, task_meta)
         self.assertGreaterEqual(score, 0.99)
+
+    def test_prefix_choices_are_scored_in_either_order(self):
+        # A has uniform probability, then B is nearly certain. The average
+        # loss of AB should therefore be lower than that of A alone.
+        model = torch.nn.Embedding(128, 128)
+        with torch.no_grad():
+            model.weight.zero_()
+            model.weight[ord("A") + 3, ord("B") + 3] = 30
+        meta = {"task_type": "multiple_choice", "num_fewshot": 0, "continuation_delimiter": " "}
+        for choices in (["A", "AB"], ["AB", "A"]):
+            with self.subTest(choices=choices):
+                item = {"query": "Q", "choices": choices, "gold": choices.index("AB")}
+                self.assertEqual(evaluate_task(model, self.tokenizer, [item], self.device, meta), 1.0)
+
+    def test_mc_boundary_merge_is_scored_only_for_the_affected_choice(self):
+        class MergeTokenizer(DummyTokenizer):
+            def encode(self, text, add_special_tokens=False):
+                return super().encode(text.replace(" A", "X"))
+
+        tokenizer = MergeTokenizer()
+        rows, starts, ends = batch_sequences_mc(tokenizer, ["Q A", "Q B"], prompt_stem="Q ")
+        self.assertEqual(starts, [2, 3])  # BOS, Q, then either a merged token or a space
+        self.assertEqual([row[s:e] for row, s, e in zip(rows, starts, ends)],
+                         [tokenizer.encode("X"), tokenizer.encode("B")])
+
+    def test_mc_rejects_empty_answers_and_nonfinite_scores(self):
+        meta = {"task_type": "multiple_choice", "num_fewshot": 0, "continuation_delimiter": " "}
+        for choices in ([], ["", "A"], ["A", ""]):
+            item = {"query": "Q", "choices": choices, "gold": 0}
+            with self.assertRaisesRegex(ValueError, "multiple-choice"):
+                evaluate_task(self.model, self.tokenizer, [item], self.device, meta)
+        model = torch.nn.Embedding(128, 128)
+        torch.nn.init.constant_(model.weight, float("nan"))
+        item = {"query": "Q", "choices": ["A", "B"], "gold": 0}
+        with self.assertRaisesRegex(ValueError, "non-finite"):
+            evaluate_task(model, self.tokenizer, [item], self.device, meta)
 
     def test_evaluate_task_schema(self):
         data = [

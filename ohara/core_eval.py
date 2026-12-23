@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import math
 import random
 import shutil
 import tempfile
@@ -111,11 +112,16 @@ def stack_sequences(tokens, pad_token_id):
     return input_ids
 
 
-def batch_sequences_mc(tokenizer, prompts):
+def batch_sequences_mc(tokenizer, prompts, *, prompt_stem):
+    """Score each choice from the question boundary, including any BPE merge."""
+    context = _encode_with_bos(tokenizer, prompt_stem)
     tokens = [_encode_with_bos(tokenizer, prompt) for prompt in prompts]
-    answer_start_idx = find_common_length(tokens, direction="left")
-    start_indices = [answer_start_idx] * len(prompts)
+    # Choices may share answer tokens or even be prefixes of one another.
+    # A boundary merge may also change the last context token for just one choice.
+    start_indices = [find_common_length([context, row]) for row in tokens]
     end_indices = [len(x) for x in tokens]
+    if any(start >= end for start, end in zip(start_indices, end_indices)):
+        raise ValueError("multiple-choice answer is empty in token space")
     return tokens, start_indices, end_indices
 
 
@@ -211,7 +217,10 @@ def evaluate_example(idx, model, tokenizer, data, device, task_meta):
 
     if task_type == "multiple_choice":
         prompts = render_prompts_mc(item, continuation_delimiter, fewshot_examples)
-        tokens, start_idxs, end_idxs = batch_sequences_mc(tokenizer, prompts)
+        if not prompts:
+            raise ValueError("multiple-choice question has no answers")
+        prompt_stem = prompts[0].removesuffix(str(item["choices"][0]))
+        tokens, start_idxs, end_idxs = batch_sequences_mc(tokenizer, prompts, prompt_stem=prompt_stem)
     elif task_type == "schema":
         prompts = render_prompts_schema(item, continuation_delimiter, fewshot_examples)
         tokens, start_idxs, end_idxs = batch_sequences_schema(tokenizer, prompts)
@@ -253,6 +262,8 @@ def evaluate_example(idx, model, tokenizer, data, device, task_meta):
         losses[row_idx, si - 1 : ei - 1].mean().item()
         for row_idx, (si, ei) in enumerate(zip(start_idxs, end_idxs))
     ]
+    if not all(math.isfinite(loss) for loss in mean_losses):
+        raise ValueError(f"non-finite {task_type} score at example {idx}")
     pred_idx = mean_losses.index(min(mean_losses))
     return pred_idx == item["gold"]
 
