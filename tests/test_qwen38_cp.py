@@ -102,4 +102,5 @@ def _delta_worker(rank, rendezvous):
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two CUDA GPUs and FLA")
 def test_fla_context_state_and_backward_match_reference(tmp_path):
+    pytest.importorskip("fla", reason="requires flash-linear-attention")
     mp.spawn(_delta_worker, args=(f"file://{tmp_path / 'fla-cp'}",), nprocs=2)

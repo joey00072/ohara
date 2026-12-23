@@ -203,6 +203,7 @@ def test_sparse_kernel_forward_backward(length, slots, dim, dtype):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA and FLA")
 def test_fla_delta_matches_reference():
+    pytest.importorskip("fla", reason="requires flash-linear-attention")
     from ohara.models.qwen38.ops import delta
 
     q, k, v = [torch.randn(1, 65, 2, 32, device="cuda", dtype=torch.bfloat16, requires_grad=True)
