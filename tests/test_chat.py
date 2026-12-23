@@ -412,6 +412,55 @@ def tiny_engine(tokenizer, *, max_sequence_length=128, forced_token=None):
     return ChatEngine(model, tokenizer, device="cpu", dtype=torch.float32)
 
 
+@pytest.fixture
+def templated_tokenizer():
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    from transformers import PreTrainedTokenizerFast
+
+    vocab = {"<unk>": 0, "hello": 1, "<bos>": 2, "<eos>": 3, "think": 4}
+    backend = Tokenizer(models.WordLevel(vocab, unk_token="<unk>"))
+    backend.pre_tokenizer = pre_tokenizers.Whitespace()
+    return PreTrainedTokenizerFast(
+        tokenizer_object=backend, unk_token="<unk>", bos_token="<bos>", eos_token="<eos>",
+        chat_template="{{ messages[0]['content'] }}{% if enable_thinking %} think{% endif %}",
+    )
+
+
+def test_sft_keeps_ohara_prompt_and_stop_token_across_reload(tmp_path, templated_tokenizer):
+    tokenizer = templated_tokenizer
+    add_chat_tokens(tokenizer)
+    messages = [{"role": "user", "content": "hello"}]
+    expected = render_for_completion(tokenizer, messages)
+    end = special_token_ids(tokenizer)[ASSISTANT_END]
+    checkpoint = tmp_path / "sft.pt"
+    tokenizer.save_pretrained(checkpoint.with_suffix(""))
+    torch.save({"model": tiny_engine(tokenizer).model.state_dict()}, checkpoint)
+
+    engine = ChatEngine.from_checkpoint(checkpoint, device="cpu")
+    engine.save_pretrained(tmp_path / "export")
+    reloaded = ChatEngine.from_pretrained(tmp_path / "export", device="cpu", local_files_only=True)
+    for chat in (engine, reloaded):
+        assert chat.render_prompt(messages) == expected
+        assert chat.stop_token_ids == {end, tokenizer.eos_token_id}
+
+
+def test_qwen_keeps_native_chat_template_and_stop_tokens(tmp_path, templated_tokenizer):
+    from ohara.models.qwen3 import Qwen3, Qwen3Config
+
+    tokenizer = templated_tokenizer
+    model = Qwen3(Qwen3Config(
+        vocab_size=len(tokenizer), max_sequence_length=32, hidden_size=16, intermediate_size=32,
+        num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=1, head_dim=8,
+        bos_token_id=tokenizer.bos_token_id, eos_token_id=tokenizer.eos_token_id,
+    ))
+    ChatEngine(model, tokenizer, device="cpu").save_pretrained(tmp_path)
+    engine = ChatEngine.from_pretrained(tmp_path, device="cpu", local_files_only=True)
+    messages = [{"role": "user", "content": "hello"}]
+    assert engine.render_prompt(messages) == [1]
+    assert engine.render_prompt(messages, enable_thinking=True) == [1, 4]
+    assert engine.stop_token_ids == {tokenizer.bos_token_id, tokenizer.eos_token_id}
+
+
 class ChatEngineTests(unittest.TestCase):
     def setUp(self):
         self.tokenizer = chat_tokenizer()

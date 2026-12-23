@@ -19,6 +19,7 @@ from transformers import PreTrainedTokenizerBase
 
 from ohara.chat import (
     ASSISTANT_END,
+    CHAT_SPECIAL_TOKENS,
     load_chat_tokenizer,
     render_for_completion,
     special_token_ids,
@@ -280,7 +281,12 @@ class ChatEngine:
         self.model = model.to(device=self.device, dtype=self.dtype).eval()
         self.tokenizer = tokenizer
         self.enable_thinking = enable_thinking
+        # Ohara SFT uses its own turn markers even when the base tokenizer
+        # carries a chat template. Keep native templates for models like Qwen3.
         self.uses_hf_chat_template = bool(getattr(tokenizer, "chat_template", None))
+        if self.uses_hf_chat_template and isinstance(model, Llama):
+            vocab = tokenizer.get_vocab()
+            self.uses_hf_chat_template = not all(token in vocab for token in CHAT_SPECIAL_TOKENS)
         self.supports_thinking = self.uses_hf_chat_template and bool(
             getattr(model, "supports_thinking", False)
         )
