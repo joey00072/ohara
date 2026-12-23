@@ -12,8 +12,7 @@ import re
 from typing import Any, Callable, Iterator, Sequence
 
 import torch
-import torch.distributed as dist
-from torch.utils.data import IterableDataset, get_worker_info
+from torch.utils.data import IterableDataset
 
 from ohara.data_parallel import DataParallelIterableDataset
 from transformers import PreTrainedTokenizerBase
@@ -280,17 +279,6 @@ class ConversationDataset(DataParallelIterableDataset, IterableDataset):
             self.pad_token_id = tokenizer.eos_token_id
         if self.pad_token_id is None:
             raise ValueError("tokenizer must define a PAD or EOS token for padding")
-
-    def _shard(self) -> tuple[int, int]:
-        worker = get_worker_info()
-        worker_id = worker.id if worker is not None else 0
-        num_workers = worker.num_workers if worker is not None else 1
-        rank, world_size = self.data_rank, self.data_world_size
-        if rank is None or world_size is None:
-            distributed = dist.is_available() and dist.is_initialized()
-            rank = dist.get_rank() if distributed else 0
-            world_size = dist.get_world_size() if distributed else 1
-        return rank * num_workers + worker_id, world_size * num_workers
 
     def _rendered(self, epoch: int) -> Iterator[tuple[list[int], list[int]]]:
         """Yield (ids, mask) for this shard's conversations, skipping bad rows."""
