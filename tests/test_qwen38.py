@@ -145,7 +145,7 @@ def test_mtp_teacher_forcing_shifts_and_shared_layer():
     assert model.mtp.hidden_proj.weight.grad.abs().sum() > 0
 
 
-def _sharded_lookup(rank, rendezvous, empty_owner):
+def _sharded_lookup(rank, rendezvous):
     torch.set_num_threads(1)
     dist.init_process_group("gloo", rank=rank, world_size=2, init_method=rendezvous,
                             timeout=timedelta(seconds=60))
@@ -156,25 +156,27 @@ def _sharded_lookup(rank, rendezvous, empty_owner):
         local = embedding.weight.to_local()
         with torch.no_grad():
             local.copy_(weight.detach()[embedding.start:embedding.start + local.size(0)])
-        requests = [torch.tensor([[0, 7, 0, 10]]), torch.tensor([[8, 9, 7, 1]])]
-        if empty_owner:
-            # One rank requests nothing, and every requested row belongs to rank zero.
-            requests = [torch.tensor([[0, 0, 1, 1]]), torch.empty((1, 0), dtype=torch.long)]
-        actual = embedding(requests[rank])
-        torch.testing.assert_close(actual, F.embedding(requests[rank], weight))
-        actual.square().sum().backward()
-        expected_loss = sum(F.embedding(ids, weight).square().sum() for ids in requests) / 2
-        expected_loss.backward()
-        torch.testing.assert_close(
-            embedding.weight.grad.to_local(), weight.grad[embedding.start:embedding.start + local.size(0)],
-        )
+        for requests in (
+            [torch.tensor([[0, 7, 0, 10]]), torch.tensor([[8, 9, 7, 1]])],
+            # Rank one requests nothing and all requested rows belong to rank zero.
+            [torch.tensor([[0, 0, 1, 1]]), torch.empty((1, 0), dtype=torch.long)],
+        ):
+            embedding.zero_grad(set_to_none=True)
+            weight.grad = None
+            actual = embedding(requests[rank])
+            torch.testing.assert_close(actual, F.embedding(requests[rank], weight))
+            actual.square().sum().backward()
+            expected_loss = sum(F.embedding(ids, weight).square().sum() for ids in requests) / 2
+            expected_loss.backward()
+            torch.testing.assert_close(
+                embedding.weight.grad.to_local(), weight.grad[embedding.start:embedding.start + local.size(0)],
+            )
     finally:
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("empty_owner", [False, True])
-def test_row_sharded_lookup_outputs_and_global_mean_gradients(tmp_path, empty_owner):
-    mp.spawn(_sharded_lookup, args=(f"file://{tmp_path / 'pg'}", empty_owner), nprocs=2)
+def test_row_sharded_lookup_outputs_and_global_mean_gradients(tmp_path):
+    mp.spawn(_sharded_lookup, args=(f"file://{tmp_path / 'pg'}",), nprocs=2)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available() and os.environ.get("TRITON_INTERPRET") != "1",

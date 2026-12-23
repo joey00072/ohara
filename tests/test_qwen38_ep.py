@@ -34,13 +34,6 @@ def _config():
     )
 
 
-def _copy_dense_grads(dense: Experts):
-    gradients = {}
-    for name, parameter in dense.named_parameters():
-        gradients[name] = None if parameter.grad is None else parameter.grad.detach().clone()
-    return gradients
-
-
 @torch.no_grad()
 def _make_dense_experts_trainable(dense: Experts):
     # ``GroupedMoE`` intentionally starts as a residual no-op.  These tests
@@ -83,22 +76,19 @@ def test_single_rank_matches_dense_experts_and_optimizer_update():
     assert ep.w_down.grad.abs().sum() > 0
     assert ep.router.weight.grad.abs().sum() > 0
 
-    dense_grads = _copy_dense_grads(dense)
+    dense_parameters = dict(dense.named_parameters())
     for name, parameter in ep.named_parameters():
-        dense_name = name
-        if name in {"w_gate", "w_up", "w_down"}:
-            dense_grads[dense_name] = dense_grads[dense_name]
-        torch.testing.assert_close(parameter.grad, dense_grads[dense_name])
+        torch.testing.assert_close(parameter.grad, dense_parameters[name].grad)
 
     dense_optimizer = torch.optim.AdamW(dense.parameters(), lr=2e-3)
     ep_optimizer = torch.optim.AdamW(ep.parameters(), lr=2e-3)
     dense_optimizer.step()
     ep_optimizer.step()
     for name, parameter in ep.named_parameters():
-        torch.testing.assert_close(parameter, dict(dense.named_parameters())[name])
+        torch.testing.assert_close(parameter, dense_parameters[name])
 
 
-def _distributed_ep_worker(rank: int, rendezvous: str, empty_destination: bool = False):
+def _distributed_ep_worker(rank: int, rendezvous: str):
     torch.set_num_threads(1)
     dist.init_process_group(
         "gloo", rank=rank, world_size=2, init_method=rendezvous,
@@ -114,106 +104,92 @@ def _distributed_ep_worker(rank: int, rendezvous: str, empty_destination: bool =
                 dist.broadcast(reference, src=0)
                 torch.testing.assert_close(parameter, reference)
 
-        torch.manual_seed(41)
-        dense = Experts(_config()).train()
-        _make_dense_experts_trainable(dense)
-        ep = ExpertParallelMoE.from_dense(dense, backend="torch").train()
-        if empty_destination:
-            # Positive first feature makes every top-k pair target experts 0/1,
-            # leaving rank 1's local experts empty while rank 1 still sends
-            # its own tokens to rank 0.
-            with torch.no_grad():
-                dense.router.weight.zero_()
-                dense.router.weight[0, 0] = 10.0
-                dense.router.weight[1, 0] = 9.0
-                ep.router.weight.copy_(dense.router.weight)
-
-        x = torch.randn(2, 3, 8) + rank * 0.7
-        target = torch.randn_like(x)
-        if empty_destination:
-            with torch.no_grad():
-                x[..., 0].abs_().add_(1.0)
-        x.requires_grad_()
-
-        dense_output, _ = dense(x)
-        ep_output, _ = ep(x)
-        torch.testing.assert_close(ep_output, dense_output, atol=1e-6, rtol=1e-5)
-        loss = (ep_output - target).square().mean()
-        dense_loss = (dense_output - target).square().mean()
-        loss.backward()
-        dense_loss.backward()
-        sync_gradients(ep)
-
-        # Every dense rank sees a different local token set.  The EP shard
-        # must equal the mean gradient of the corresponding dense expert.
-        dense_grads = _copy_dense_grads(dense)
-        for gradient in dense_grads.values():
-            if gradient is not None:
-                dist.all_reduce(gradient)
-                gradient.div_(2)
-        for name, parameter in dense.named_parameters():
-            if dense_grads[name] is not None:
-                parameter.grad.copy_(dense_grads[name])
-        for name, parameter in ep.named_parameters():
-            expected = dense_grads[name]
-            if expected is None:
-                assert parameter.grad is None, name
-                continue
-            if name in {"w_gate", "w_up", "w_down"}:
-                start = ep.expert_start
-                stop = start + ep.local_num_experts
-                expected = expected[start:stop]
-            torch.testing.assert_close(parameter.grad, expected, atol=2e-6, rtol=2e-5)
-        assert x.grad is not None and x.grad.abs().sum() > 0
-        assert ep.router.weight.grad is not None and ep.router.weight.grad.abs().sum() > 0
-        if not empty_destination or rank == 0:
-            assert ep.w_gate.grad.abs().sum() > 0
-            assert ep.w_up.grad.abs().sum() > 0
-            assert ep.w_down.grad.abs().sum() > 0
-        else:
-            assert ep.w_gate.grad is not None
-            assert ep.w_up.grad is not None
-            assert ep.w_down.grad is not None
-
-        # A shared AdamW step must remain identical on both replicated copies,
-        # while each local expert shard must match its dense slice.
-        dense_optimizer = torch.optim.AdamW(dense.parameters(), lr=2e-3)
-        ep_optimizer = torch.optim.AdamW(ep.parameters(), lr=2e-3)
-        dense_optimizer.step()
-        ep_optimizer.step()
-        dense_parameters = dict(dense.named_parameters())
-        for name, parameter in ep.named_parameters():
-            expected = dense_parameters[name]
-            if name in {"w_gate", "w_up", "w_down"}:
-                expected = expected[ep.expert_start:ep.expert_start + ep.local_num_experts]
-            torch.testing.assert_close(parameter, expected, atol=2e-6, rtol=2e-5)
-
-        if empty_destination:
-            assert ep.expert_load(reset=False).tolist() == [12, 12, 0, 0]
-            if rank == 1:
-                assert ep.local_num_experts == 2
-                assert ep.expert_counts.sum() == 0
-        dist.barrier()
+        _check_expert_shards(rank, empty_destination=False)
+        _check_expert_shards(rank, empty_destination=True)
     finally:
         dist.destroy_process_group()
 
 
-def test_two_rank_ep_matches_dense_gradients_and_updates(tmp_path):
-    mp.spawn(
-        _distributed_ep_worker,
-        args=(f"file://{tmp_path / 'ep'}",),
-        nprocs=2,
-        join=True,
-    )
+def _check_expert_shards(rank, *, empty_destination):
+    torch.manual_seed(41)
+    dense = Experts(_config()).train()
+    _make_dense_experts_trainable(dense)
+    ep = ExpertParallelMoE.from_dense(dense, backend="torch").train()
+    if empty_destination:
+        # Positive first feature makes every top-k pair target experts 0/1,
+        # leaving rank 1's local experts empty while rank 1 still sends
+        # its own tokens to rank 0.
+        with torch.no_grad():
+            dense.router.weight.zero_()
+            dense.router.weight[0, 0] = 10.0
+            dense.router.weight[1, 0] = 9.0
+            ep.router.weight.copy_(dense.router.weight)
+
+    x = torch.randn(2, 3, 8) + rank * 0.7
+    target = torch.randn_like(x)
+    if empty_destination:
+        with torch.no_grad():
+            x[..., 0].abs_().add_(1.0)
+    x.requires_grad_()
+
+    dense_output, _ = dense(x)
+    ep_output, _ = ep(x)
+    torch.testing.assert_close(ep_output, dense_output, atol=1e-6, rtol=1e-5)
+    loss = (ep_output - target).square().mean()
+    dense_loss = (dense_output - target).square().mean()
+    loss.backward()
+    dense_loss.backward()
+    sync_gradients(ep)
+
+    # Every dense rank sees a different local token set.  The EP shard
+    # must equal the mean gradient of the corresponding dense expert.
+    dense_parameters = dict(dense.named_parameters())
+    for parameter in dense_parameters.values():
+        if parameter.grad is not None:
+            dist.all_reduce(parameter.grad)
+            parameter.grad.div_(2)
+    for name, parameter in ep.named_parameters():
+        expected = dense_parameters[name].grad
+        if expected is None:
+            assert parameter.grad is None, name
+            continue
+        if name in {"w_gate", "w_up", "w_down"}:
+            start = ep.expert_start
+            stop = start + ep.local_num_experts
+            expected = expected[start:stop]
+        torch.testing.assert_close(parameter.grad, expected, atol=2e-6, rtol=2e-5)
+    assert x.grad is not None and x.grad.abs().sum() > 0
+    assert ep.router.weight.grad is not None and ep.router.weight.grad.abs().sum() > 0
+    if not empty_destination or rank == 0:
+        assert ep.w_gate.grad.abs().sum() > 0
+        assert ep.w_up.grad.abs().sum() > 0
+        assert ep.w_down.grad.abs().sum() > 0
+    else:
+        assert ep.w_gate.grad is not None
+        assert ep.w_up.grad is not None
+        assert ep.w_down.grad is not None
+
+    # A shared AdamW step must remain identical on both replicated copies,
+    # while each local expert shard must match its dense slice.
+    dense_optimizer = torch.optim.AdamW(dense.parameters(), lr=2e-3)
+    ep_optimizer = torch.optim.AdamW(ep.parameters(), lr=2e-3)
+    dense_optimizer.step()
+    ep_optimizer.step()
+    for name, parameter in ep.named_parameters():
+        expected = dense_parameters[name]
+        if name in {"w_gate", "w_up", "w_down"}:
+            expected = expected[ep.expert_start:ep.expert_start + ep.local_num_experts]
+        torch.testing.assert_close(parameter, expected, atol=2e-6, rtol=2e-5)
+
+    if empty_destination:
+        assert ep.expert_load(reset=False).tolist() == [12, 12, 0, 0]
+        if rank == 1:
+            assert ep.local_num_experts == 2
+            assert ep.expert_counts.sum() == 0
 
 
-def test_two_rank_ep_handles_empty_destination_and_repeated_token_routes(tmp_path):
-    mp.spawn(
-        _distributed_ep_worker,
-        args=(f"file://{tmp_path / 'ep-empty'}", True),
-        nprocs=2,
-        join=True,
-    )
+def test_two_rank_ep_matches_dense_updates_including_empty_destination(tmp_path):
+    mp.spawn(_distributed_ep_worker, args=(f"file://{tmp_path / 'ep'}",), nprocs=2)
 
 
 def test_eval_returns_zero_auxiliary_loss():
