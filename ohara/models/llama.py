@@ -18,6 +18,18 @@ from ohara.modules.moe_grouped import GroupedMoE
 from ohara.modules.norm import RMSNorm
 
 
+def cast_checkpoint_tensor(
+    key: str, value: torch.Tensor, dtype: torch.dtype | None
+) -> torch.Tensor:
+    """Cast checkpoint weights while preserving the FP32 expert bias."""
+    # Rounding the bias can change the top-k experts even if we upcast it later.
+    if key.endswith(".router_bias"):
+        return value.float()
+    if dtype is not None and value.is_floating_point():
+        return value.to(dtype=dtype)
+    return value
+
+
 @dataclass
 class Config:
     vocab_size: int = 65
@@ -674,12 +686,7 @@ class Llama(nn.Module):
                     f"duplicate tensors across safetensors shards: {sorted(duplicates)[:5]}"
                 )
             loaded.update(shard)
-            shard = {
-                key: value.to(dtype=dtype)
-                if dtype is not None and value.is_floating_point()
-                else value
-                for key, value in shard.items()
-            }
+            shard = {key: cast_checkpoint_tensor(key, value, dtype) for key, value in shard.items()}
             model.load_state_dict(shard, strict=False, assign=True)
 
         unexpected = sorted(loaded - expected)

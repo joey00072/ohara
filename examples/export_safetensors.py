@@ -18,7 +18,7 @@ from pathlib import Path
 import torch
 from safetensors.torch import save_file
 
-from ohara.models.llama import Config
+from ohara.models.llama import Config, cast_checkpoint_tensor
 from ohara.chat_engine import config_from_state_dict, strip_wrapper_prefixes
 
 
@@ -90,8 +90,7 @@ def export(
             continue
         # safetensors rejects shared storage and needs a contiguous layout, so
         # clone rather than risk an alias between tied or viewed tensors.
-        if dtype is not None and value.is_floating_point():
-            value = value.to(dtype=dtype)
+        value = cast_checkpoint_tensor(key, value, dtype)
         tensors[key] = value.detach().cpu().contiguous().clone()
 
     if not tensors:
