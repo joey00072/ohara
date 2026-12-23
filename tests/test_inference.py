@@ -54,20 +54,6 @@ class InferenceTests(unittest.TestCase):
         token = Inference.sampler(logits, temperature=0.0)
         self.assertEqual(token.item(), 2)
 
-    def test_generate_returns_full_text_not_last_token(self):
-        model = DummyModel()
-        tokenizer = DummyTokenizer()
-        inf = Inference(
-            model=model,
-            tokenizer=tokenizer,
-            device="cpu",
-            max_new_tokens=3,
-            use_kv_cache=False,
-        )
-
-        output = inf.generate("hello", stream=False, temperature=0.0)
-        self.assertEqual(output, "1 2 3 5 5 5")
-
     def test_cached_generation_prefills_then_decodes_one_token_at_a_time(self):
         model = CachedDummyModel()
         inf = Inference(
@@ -110,7 +96,7 @@ def test_default_gpt_inference_matches_explicit_uncached_generation():
 
 
 def test_cache_builder_returning_none_uses_full_prefix():
-    class NoCacheModel(torch.nn.Module):
+    class NoCacheModel(DummyModel):
         def __init__(self):
             super().__init__()
             self.lengths = []
@@ -120,13 +106,14 @@ def test_cache_builder_returning_none_uses_full_prefix():
 
         def forward(self, inputs):
             self.lengths.append(inputs.size(1))
-            return torch.zeros(*inputs.shape, 8)
+            return super().forward(inputs)
 
     model = NoCacheModel()
-    Inference(model, DummyTokenizer(), device="cpu").generate(
+    output = Inference(model, DummyTokenizer(), device="cpu").generate(
         "hi", max_new_tokens=3, temperature=0.0, stream=False,
     )
     assert model.lengths == [3, 4, 5]
+    assert output == "1 2 3 5 5 5"
 
 
 if __name__ == "__main__":

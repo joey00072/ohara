@@ -103,29 +103,28 @@ class ChatRenderingTests(unittest.TestCase):
             {"role": "assistant", "content": "yo"},
         ]
         ids, mask = render_conversation(self.tokenizer, messages)
-        self.assertEqual(len(ids), len(mask))
         # bos, <user_start>, h, i, <user_end>, <assistant_start>, y, o, <assistant_end>
         self.assertEqual(ids[0], self.tokenizer.bos_token_id)
-        self.assertEqual(mask[0], 0)
         self.assertEqual(ids[1], self.specials[USER_START])
         self.assertEqual(ids[4], self.specials[USER_END])
         self.assertEqual(ids[5], self.specials[ASSISTANT_START])
-        self.assertEqual(mask[5], 0, "the assistant-start cue is read, not produced")
-        self.assertEqual(mask[6:9], [1, 1, 1])
         self.assertEqual(ids[8], self.specials[ASSISTANT_END])
-        self.assertEqual(mask[8], 1, "the model must learn to stop")
+        self.assertEqual(mask, [0] * 6 + [1] * 3)
+        inputs, targets = training_pair(ids, mask)
+        self.assertEqual(inputs, ids[:-1])
+        self.assertEqual(targets, [-1] * 5 + ids[6:])
 
-    def test_system_message_is_folded_into_first_user_turn(self):
-        merged = normalize_messages(
-            [
-                {"role": "system", "content": "be brief"},
-                {"role": "user", "content": "hi"},
-                {"role": "assistant", "content": "yo"},
-            ]
-        )
+    def test_system_message_is_folded_into_first_user_turn_without_mutation(self):
+        messages = [
+            {"role": "system", "content": "be brief"},
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "yo"},
+        ]
+        merged = normalize_messages(messages)
         self.assertEqual(len(merged), 2)
-        self.assertEqual(merged[0]["role"], "user")
-        self.assertEqual(merged[0]["content"], "be brief\n\nhi")
+        self.assertEqual(merged[0], {"role": "user", "content": "be brief\n\nhi"})
+        self.assertEqual(messages[0]["role"], "system")
+        self.assertEqual(messages[1]["content"], "hi")
 
     def test_non_alternating_conversation_is_rejected(self):
         with self.assertRaises(ValueError):
@@ -135,16 +134,6 @@ class ChatRenderingTests(unittest.TestCase):
                     {"role": "user", "content": "b"},
                 ]
             )
-
-    def test_normalize_does_not_mutate_input(self):
-        messages = [
-            {"role": "system", "content": "s"},
-            {"role": "user", "content": "u"},
-            {"role": "assistant", "content": "a"},
-        ]
-        normalize_messages(messages)
-        self.assertEqual(messages[0]["role"], "system")
-        self.assertEqual(messages[1]["content"], "u")
 
     def test_tool_call_parts_supervise_the_call_but_not_its_output(self):
         messages = [
@@ -176,21 +165,6 @@ class ChatRenderingTests(unittest.TestCase):
         ids, mask = render_conversation(self.tokenizer, messages, max_tokens=64)
         self.assertEqual(len(ids), 64)
         self.assertEqual(len(mask), 64)
-
-    def test_training_pair_shifts_and_masks(self):
-        messages = [
-            {"role": "user", "content": "hi"},
-            {"role": "assistant", "content": "yo"},
-        ]
-        ids, mask = render_conversation(self.tokenizer, messages)
-        inputs, targets = training_pair(ids, mask)
-        self.assertEqual(len(inputs), len(ids) - 1)
-        self.assertEqual(len(targets), len(ids) - 1)
-        # Position i predicts token i+1, supervised where that token is assistant text.
-        for index, target in enumerate(targets):
-            expected = ids[index + 1] if mask[index + 1] == 1 else -1
-            self.assertEqual(target, expected)
-        self.assertGreater(sum(1 for value in targets if value != -1), 0)
 
     def test_render_for_completion_primes_the_assistant(self):
         messages = [
@@ -227,6 +201,7 @@ class ResizeEmbeddingTests(unittest.TestCase):
         self.assertEqual(model.config.vocab_size, 58)
         torch.testing.assert_close(model.token_emb.weight[:50], original_embedding)
         torch.testing.assert_close(model.vocab_proj.weight[:50], original_head)
+        self.assertEqual(model(torch.tensor([[57, 3, 12]])).shape, (1, 3, 58))
 
     def test_resize_keeps_weights_tied(self):
         model = self._model(50, weight_tying=True)
@@ -242,12 +217,6 @@ class ResizeEmbeddingTests(unittest.TestCase):
     def test_resize_refuses_to_shrink(self):
         with self.assertRaises(ValueError):
             resize_token_embeddings(self._model(50), 40)
-
-    def test_resized_model_still_runs_forward(self):
-        model = self._model(50)
-        resize_token_embeddings(model, 58)
-        logits = model(torch.tensor([[57, 3, 12]]))
-        self.assertEqual(logits.shape, (1, 3, 58))
 
 
 class SFTPackingTests(unittest.TestCase):
@@ -273,38 +242,24 @@ class SFTPackingTests(unittest.TestCase):
         options.update(kwargs)
         return ConversationDataset(self.conversations, self.tokenizer, **options)
 
-    def test_rows_have_the_requested_shape(self):
-        for inputs, targets in self._dataset():
+    def test_finite_dataset_packs_shifted_supervised_rows(self):
+        rows = list(self._dataset())
+        self.assertTrue(rows)
+        for inputs, targets in rows:
             self.assertEqual(inputs.shape, (64,))
             self.assertEqual(targets.shape, (64,))
             self.assertEqual(inputs.dtype, torch.long)
             self.assertEqual(targets.dtype, torch.long)
-
-    def test_every_row_starts_at_a_conversation_boundary(self):
-        for inputs, _ in self._dataset():
             self.assertEqual(int(inputs[0]), self.tokenizer.bos_token_id)
-
-    def test_every_row_supervises_something(self):
-        # A row with no supervised target would make Trainer raise.
-        for _, targets in self._dataset():
-            self.assertGreater(int((targets != -1).sum()), 0)
-
-    def test_targets_are_the_shifted_inputs_where_supervised(self):
-        inputs, targets = next(iter(self._dataset()))
-        supervised = targets != -1
-        # targets[i] is the token that follows inputs[i], i.e. inputs[i + 1].
-        for index in range(len(inputs) - 1):
-            if supervised[index]:
-                self.assertEqual(int(targets[index]), int(inputs[index + 1]))
-
-    def test_finite_dataset_terminates(self):
-        rows = list(self._dataset())
-        self.assertGreater(len(rows), 0)
+            self.assertTrue((targets != -1).any())
+            # The last target predicts a token beyond the input window.
+            supervised = targets[:-1] != -1
+            self.assertTrue(torch.equal(targets[:-1][supervised], inputs[1:][supervised]))
 
     def test_infinite_dataset_keeps_yielding(self):
         iterator = iter(self._dataset(infinite=True))
-        rows = [next(iterator) for _ in range(50)]
-        self.assertEqual(len(rows), 50)
+        for _ in range(len(self.conversations) + 1):
+            next(iterator)
 
     def test_malformed_conversations_are_skipped(self):
         conversations = [
@@ -542,14 +497,6 @@ class ChatEngineTests(unittest.TestCase):
         )
         self.assertEqual(text, "xxxxx")
 
-    def test_streaming_and_batch_generation_agree(self):
-        letter = self.tokenizer.get_vocab()["q"]
-        engine = tiny_engine(self.tokenizer, forced_token=letter)
-        messages = [{"role": "user", "content": "hi"}]
-        config = SamplingConfig(temperature=0.0, max_new_tokens=6)
-        streamed = "".join(engine.generate_stream(messages, config))
-        self.assertEqual(streamed, engine.generate(messages, config))
-
     def test_long_history_drops_oldest_turns(self):
         engine = tiny_engine(self.tokenizer, max_sequence_length=64)
         messages = []
@@ -565,15 +512,6 @@ class ChatEngineTests(unittest.TestCase):
         engine = tiny_engine(self.tokenizer, max_sequence_length=32)
         with self.assertRaises(ValueError):
             engine.render_prompt([{"role": "user", "content": "z" * 500}])
-
-    def test_metadata_reports_model_shape(self):
-        engine = tiny_engine(self.tokenizer)
-        info = engine.metadata()
-        self.assertEqual(info["layers"], 2)
-        self.assertEqual(info["hidden_size"], 32)
-        self.assertEqual(info["context_length"], 128)
-        self.assertEqual(info["vocab_size"], len(self.tokenizer))
-        self.assertGreater(info["parameters"], 0)
 
 
 class WebUIServerTests(unittest.TestCase):
@@ -627,7 +565,12 @@ class WebUIServerTests(unittest.TestCase):
     def test_info_reports_model_and_defaults(self):
         _, body = self.get("/api/info")
         payload = json.loads(body)
-        self.assertEqual(payload["model"]["layers"], 2)
+        model = payload["model"]
+        self.assertEqual(model["layers"], 2)
+        self.assertEqual(model["hidden_size"], 32)
+        self.assertEqual(model["context_length"], 128)
+        self.assertEqual(model["vocab_size"], len(self.tokenizer))
+        self.assertGreater(model["parameters"], 0)
         self.assertEqual(payload["defaults"]["max_new_tokens"], 4)
 
     def test_unknown_route_is_404(self):

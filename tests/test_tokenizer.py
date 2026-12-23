@@ -44,68 +44,33 @@ class DummyTokenizer:
 
 
 class TokenizerTests(unittest.TestCase):
-    def test_load_tokenizer_prefers_hf(self):
-        hf_tok = DummyTokenizer("hf-model")
-        with patch("ohara.tokenizer.AutoTokenizer.from_pretrained", return_value=hf_tok) as mocked:
-            result = load_tokenizer(hf_name="hf-model", tokenizer_dir="./does-not-matter", prefer_hf=True)
-
-        self.assertEqual(result.source, "hf")
-        self.assertIs(result.tokenizer, hf_tok)
-        mocked.assert_called_once()
-        call_args = mocked.call_args[0]
-        self.assertEqual(call_args[0], "hf-model")
+    def test_load_tokenizer_source_priority(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "tokenizer_config.json").write_text("{}")
+            for prefer_hf, source, identifier in [(True, "hf", "hf-model"), (False, "local", tmp)]:
+                tokenizer = DummyTokenizer(identifier)
+                with self.subTest(source=source), patch(
+                    "ohara.tokenizer.AutoTokenizer.from_pretrained", return_value=tokenizer
+                ) as load:
+                    result = load_tokenizer(hf_name="hf-model", tokenizer_dir=tmp, prefer_hf=prefer_hf)
+                    self.assertEqual(result.source, source)
+                    self.assertIs(result.tokenizer, tokenizer)
+                    load.assert_called_once()
+                    self.assertEqual(load.call_args.args[0], identifier)
 
     def test_load_tokenizer_falls_back_to_local_when_hf_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
-            local_dir = Path(tmp)
-            local_dir.joinpath("tokenizer.json").write_text("{}")
+            Path(tmp, "tokenizer.json").write_text("{}")
+            local = DummyTokenizer("local")
+            with patch(
+                "ohara.tokenizer.AutoTokenizer.from_pretrained",
+                side_effect=[OSError("network unavailable"), local],
+            ) as load:
+                result = load_tokenizer(hf_name="hf-model", tokenizer_dir=tmp)
 
-            local_tok = DummyTokenizer("local")
-
-            def side_effect(identifier, **kwargs):
-                if identifier == "hf-model":
-                    raise OSError("network unavailable")
-                if identifier == str(local_dir):
-                    return local_tok
-                raise AssertionError(f"Unexpected tokenizer identifier: {identifier}")
-
-            with patch("ohara.tokenizer.AutoTokenizer.from_pretrained", side_effect=side_effect):
-                result = load_tokenizer(
-                    hf_name="hf-model",
-                    tokenizer_dir=local_dir,
-                    prefer_hf=True,
-                )
-
+            self.assertEqual([call.args[0] for call in load.call_args_list], ["hf-model", tmp])
             self.assertEqual(result.source, "local")
-            self.assertIs(result.tokenizer, local_tok)
-
-    def test_load_tokenizer_local_first_when_prefer_hf_false(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            local_dir = Path(tmp)
-            local_dir.joinpath("tokenizer_config.json").write_text("{}")
-
-            local_tok = DummyTokenizer("local")
-            hf_tok = DummyTokenizer("hf-model")
-
-            call_order = []
-
-            def side_effect(identifier, **kwargs):
-                call_order.append(identifier)
-                if identifier == str(local_dir):
-                    return local_tok
-                if identifier == "hf-model":
-                    return hf_tok
-                raise AssertionError(f"Unexpected tokenizer identifier: {identifier}")
-
-            with patch("ohara.tokenizer.AutoTokenizer.from_pretrained", side_effect=side_effect):
-                result = load_tokenizer(
-                    hf_name="hf-model",
-                    tokenizer_dir=local_dir,
-                    prefer_hf=False,
-                )
-
-            self.assertEqual(result.source, "local")
-            self.assertEqual(call_order[0], str(local_dir))
+            self.assertIs(result.tokenizer, local)
 
     def test_bytelevel_split_utf8_counts_raw_bytes(self):
         from tokenizers import Tokenizer, models, pre_tokenizers, decoders

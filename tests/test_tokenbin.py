@@ -49,7 +49,7 @@ class FakeTokenizer:
 
 class WriteTokenBinTests(unittest.TestCase):
     def test_round_trips_documents(self):
-        tokenizer = FakeTokenizer()
+        tokenizer = FakeTokenizer(vocab_size=50_304)
         documents = ["hello", "world!", "a"]
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "train.bin"
@@ -61,17 +61,15 @@ class WriteTokenBinTests(unittest.TestCase):
             self.assertEqual(metadata["dtype"], "uint16")
 
             tokens = np.fromfile(path, dtype=TOKEN_DTYPE)
-            self.assertEqual(tokens.size, metadata["tokens"])
-            self.assertEqual(int(tokens[0]), tokenizer.bos_token_id)
-            expected = tokenizer([documents[0]])["input_ids"][0]
-            self.assertEqual(tokens[1:6].tolist(), expected)
-
-    def test_writes_sidecar_metadata(self):
-        tokenizer = FakeTokenizer()
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "train.bin"
-            write_token_bin(["abc"], tokenizer, path, log=False)
-            sidecar = json.loads((Path(directory) / "train.json").read_text())
+            expected = [
+                token
+                for ids in tokenizer(documents)["input_ids"]
+                for token in [tokenizer.bos_token_id, *ids]
+            ]
+            self.assertEqual(tokens.tolist(), expected)
+            self.assertEqual({p.name for p in path.parent.iterdir()}, {"train.bin", "train.json"})
+            sidecar = json.loads(path.with_suffix(".json").read_text())
+            self.assertEqual(sidecar, metadata)
             self.assertEqual(sidecar["vocab_size"], len(tokenizer))
             self.assertEqual(sidecar["tokenizer"], "fake")
             self.assertEqual(read_token_bin_metadata(path), sidecar)
@@ -109,23 +107,6 @@ class WriteTokenBinTests(unittest.TestCase):
             dataset = TokenBinDataset(path, max_length=2, infinite=False, shuffle=False)
             self.assertEqual(dataset.token_dtype, np.uint32)
 
-    def test_narrow_vocabularies_stay_uint16(self):
-        tokenizer = FakeTokenizer(vocab_size=50_304)
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "train.bin"
-            self.assertEqual(
-                write_token_bin(["abc"], tokenizer, path, log=False)["dtype"], "uint16"
-            )
-
-    def test_leaves_no_temporary_file(self):
-        tokenizer = FakeTokenizer()
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "train.bin"
-            write_token_bin(["abc"], tokenizer, path, log=False)
-            self.assertEqual(
-                [p.name for p in Path(directory).iterdir() if p.name.startswith(".")], []
-            )
-
 
 def build_bin(directory: Path, tokenizer, documents, name="train.bin"):
     path = directory / name
@@ -138,53 +119,25 @@ class TokenBinDatasetTests(unittest.TestCase):
         self.tokenizer = FakeTokenizer()
         self.documents = [f"document number {index} " * 4 for index in range(200)]
 
-    def test_yields_shifted_blocks_of_the_right_shape(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = build_bin(Path(directory), self.tokenizer, self.documents)
-            dataset = TokenBinDataset(path, max_length=32, infinite=False, shuffle=False)
-            inputs, targets = next(iter(dataset))
-            self.assertEqual(inputs.shape, (32,))
-            self.assertEqual(targets.shape, (32,))
-            self.assertEqual(inputs.dtype, torch.long)
-            # targets is inputs shifted by one within the same block.
-            self.assertTrue(torch.equal(inputs[1:], targets[:-1]))
-
     def test_block_contents_match_the_underlying_tokens(self):
         with tempfile.TemporaryDirectory() as directory:
             path = build_bin(Path(directory), self.tokenizer, self.documents)
             raw = np.fromfile(path, dtype=TOKEN_DTYPE).astype(np.int64)
-            dataset = TokenBinDataset(path, max_length=16, infinite=False, shuffle=False)
+            dataset = TokenBinDataset(
+                path, max_length=16, tokenizer=self.tokenizer, infinite=False, shuffle=False
+            )
             inputs, targets = next(iter(dataset))
+            self.assertEqual(inputs.dtype, torch.long)
             self.assertEqual(inputs.tolist(), raw[:16].tolist())
             self.assertEqual(targets.tolist(), raw[1:17].tolist())
-
-    def test_finite_epoch_covers_every_block_once(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = build_bin(Path(directory), self.tokenizer, self.documents)
-            dataset = TokenBinDataset(path, max_length=32, infinite=False, shuffle=False)
-            self.assertEqual(len(list(dataset)), dataset.num_blocks)
-
-    def test_shards_partition_blocks_without_overlap(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = build_bin(Path(directory), self.tokenizer, self.documents)
-            common = {"max_length": 32, "infinite": False, "shuffle": False}
-            shards = [
-                list(TokenBinDataset(path, data_rank=rank, data_world_size=4, **common))
-                for rank in range(4)
-            ]
-            counts = [len(shard) for shard in shards]
-            self.assertEqual(sum(counts), TokenBinDataset(path, **common).num_blocks)
-            # Every block appears in exactly one shard.
-            seen = [tuple(inputs.tolist()) for shard in shards for inputs, _ in shard]
-            self.assertEqual(len(seen), len(set(seen)))
 
     def test_shuffle_changes_order_but_not_contents(self):
         with tempfile.TemporaryDirectory() as directory:
             path = build_bin(Path(directory), self.tokenizer, self.documents)
             common = {"max_length": 32, "infinite": False}
-            ordered = [
-                tuple(x.tolist()) for x, _ in TokenBinDataset(path, shuffle=False, **common)
-            ]
+            dataset = TokenBinDataset(path, shuffle=False, **common)
+            ordered = [tuple(x.tolist()) for x, _ in dataset]
+            self.assertEqual(len(ordered), dataset.num_blocks)
             shuffled = [
                 tuple(x.tolist())
                 for x, _ in TokenBinDataset(path, shuffle=True, seed=7, **common)
@@ -192,13 +145,33 @@ class TokenBinDatasetTests(unittest.TestCase):
             self.assertNotEqual(ordered, shuffled)
             self.assertEqual(sorted(ordered), sorted(shuffled))
 
+    def test_shards_partition_the_epoch_deterministically(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = build_bin(Path(directory), self.tokenizer, [chr(65 + i) * 2 for i in range(20)])
+
+            def read(rank, world, shuffle):
+                dataset = TokenBinDataset(
+                    path, max_length=2, data_rank=rank, data_world_size=world,
+                    seed=17, shuffle=shuffle, infinite=False,
+                )
+                return [tuple(x.tolist()) for x, _ in dataset]
+
+            expected = read(0, 1, False)
+            self.assertEqual(len(set(expected)), 20)
+            for shuffle in (False, True):
+                shards = [read(rank, 4, shuffle) for rank in range(4)]
+                self.assertEqual(shards[0], read(0, 4, shuffle))
+                self.assertCountEqual([block for shard in shards for block in shard], expected)
+
     def test_infinite_dataset_keeps_yielding_past_one_epoch(self):
         with tempfile.TemporaryDirectory() as directory:
             path = build_bin(Path(directory), self.tokenizer, self.documents)
             dataset = TokenBinDataset(path, max_length=32, infinite=True, shuffle=False)
             iterator = iter(dataset)
-            wanted = dataset.num_blocks + 5
-            self.assertEqual(len([next(iterator) for _ in range(wanted)]), wanted)
+            first = next(iterator)
+            for _ in range(dataset.num_blocks - 1):
+                next(iterator)
+            torch.testing.assert_close(next(iterator), first)
 
     def test_start_block_skips_consumed_blocks(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -214,12 +187,6 @@ class TokenBinDatasetTests(unittest.TestCase):
             path = build_bin(Path(directory), self.tokenizer, self.documents)
             with self.assertRaises(ValueError):
                 TokenBinDataset(path, max_length=32, tokenizer=FakeTokenizer(vocab_size=999))
-
-    def test_matching_vocabulary_is_accepted(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = build_bin(Path(directory), self.tokenizer, self.documents)
-            dataset = TokenBinDataset(path, max_length=32, tokenizer=self.tokenizer)
-            self.assertGreater(dataset.num_blocks, 0)
 
     def test_missing_bin_and_sidecar_raise(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -268,21 +235,6 @@ class TokenBinIntegrityTests(unittest.TestCase):
                 path.write_bytes(payload)
                 with self.assertRaisesRegex(ValueError, "size does not match"):
                     TokenBinDataset(path, max_length=2)
-
-    def test_shuffle_shards_are_disjoint_complete_and_deterministic(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory, "train.bin")
-            tokenizer = FakeTokenizer()
-            write_token_bin([chr(65 + i) * 2 for i in range(20)], tokenizer, path, log=False)
-
-            def read(rank, world):
-                return [tuple(x.tolist()) for x, _ in TokenBinDataset(
-                    path, max_length=2, data_rank=rank, data_world_size=world,
-                    seed=17, shuffle=True, infinite=False)]
-            first, second = read(0, 2), read(1, 2)
-            self.assertEqual(first, read(0, 2))
-            self.assertFalse(set(first) & set(second))
-            self.assertEqual(set(first + second), set(read(0, 1)))
 
 
 def test_token_bin_rejects_same_size_remapped_vocabulary(tmp_path):

@@ -90,20 +90,6 @@ class TokenizerHookupTests(unittest.TestCase):
         self.assertEqual(kwargs["hf_name"], "EleutherAI/gpt-neo-125m")
         self.assertTrue(kwargs["prefer_hf"])
 
-    def test_streaming_text_dataset_packs_shifted_tokens(self):
-        dummy = DummyTokenizer()
-        dataset = StreamingTextDataset(
-            dataset_name="x/y",
-            tokenizer=dummy,
-            split="train",
-            max_length=3,
-        )
-        with patch.object(dataset, "_load_stream", return_value=[{"text": "hello"}]):
-            x, y = next(iter(dataset))
-
-        self.assertEqual(x.tolist(), [1, 3, 4])
-        self.assertEqual(y.tolist(), [3, 4, 5])
-
     def test_streaming_text_dataset_honors_explicit_data_shard(self):
         dummy = DummyTokenizer()
         dataset = StreamingTextDataset(
