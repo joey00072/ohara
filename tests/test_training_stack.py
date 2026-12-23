@@ -102,7 +102,7 @@ class TrainingStackTests(unittest.TestCase):
                 )
             )
 
-    def test_llama_kv_cache_matches_full_causal_forward(self):
+    def test_llama_kv_cache_matches_full_forward_and_validates_bounds(self):
         torch.manual_seed(11)
         model = Llama(
             Config(
@@ -112,55 +112,21 @@ class TrainingStackTests(unittest.TestCase):
                 num_attention_heads=4,
                 num_key_value_heads=2,
                 num_hidden_layers=2,
-                max_sequence_length=8,
+                max_sequence_length=6,
                 dropout=0.0,
             )
         ).eval()
-        tokens = torch.tensor([[1, 4, 7, 2, 9]])
-        full_logits = model(tokens)
-
-        cache = model.build_kv_cache()
-        prefill_logits = model(tokens[:, :3], cache, 0)
-        self.assertTrue(
-            torch.allclose(prefill_logits, full_logits[:, :3], atol=1e-5, rtol=1e-4)
-        )
-        for position in range(3, tokens.size(1)):
-            cached_logits = model(tokens[:, position : position + 1], cache, position)
-            self.assertTrue(
-                torch.allclose(
-                    cached_logits[:, -1],
-                    full_logits[:, position],
-                    atol=1e-5,
-                    rtol=1e-4,
-                )
-            )
-
-    def test_llama_kv_cache_accepts_chunk_and_validates_bounds(self):
-        model = Llama(
-            Config(
-                vocab_size=16,
-                hidden_size=16,
-                intermediate_size=32,
-                num_attention_heads=4,
-                num_hidden_layers=1,
-                max_sequence_length=4,
-                dropout=0.0,
-            )
-        ).eval()
-        tokens = torch.tensor([[1, 2, 3, 4]])
+        tokens = torch.tensor([[1, 4, 7, 2, 9, 3]])
         full_logits = model(tokens)
         cache = model.build_kv_cache()
-        model(tokens[:, :2], cache, 0)
-        chunk_logits = model(tokens[:, 2:], cache, 2)
-        self.assertTrue(
-            torch.allclose(chunk_logits, full_logits[:, 2:], atol=1e-5, rtol=1e-4)
-        )
-        with self.assertRaises(ValueError):
-            model(torch.tensor([[5]]), cache, 4)
+        for start, end in ((0, 2), (2, 4), (4, 5), (5, 6)):
+            cached = model(tokens[:, start:end], cache, start)
+            torch.testing.assert_close(cached, full_logits[:, start:end], atol=1e-5, rtol=1e-4)
 
-        non_sequential_cache = model.build_kv_cache()
         with self.assertRaises(ValueError):
-            model(tokens[:, 1:2], non_sequential_cache, 1)
+            model(tokens[:, :1], cache, 6)
+        with self.assertRaises(ValueError):
+            model(tokens[:, 1:2], model.build_kv_cache(), 1)
 
     def test_optimizer_does_not_decay_norm_parameters(self):
         model = Llama(
@@ -333,14 +299,10 @@ class TrainingStackTests(unittest.TestCase):
         )
         initial = trainer.evaluate(trainer.val_dataloader, 4)["loss"]
         self.assertAlmostEqual(initial, math.log(vocab_size), delta=0.5)
-        before = [parameter.detach().clone() for parameter in model.parameters()]
         trainer.train()
         final = trainer.evaluate(trainer.val_dataloader, 4)["loss"]
 
         self.assertLess(final, initial * 0.5)
-        self.assertTrue(
-            any(not torch.equal(old, new) for old, new in zip(before, model.parameters()))
-        )
 
     def test_gradient_accumulation_matches_single_batch_with_ignored_tokens(self):
         class TinyLM(torch.nn.Module):

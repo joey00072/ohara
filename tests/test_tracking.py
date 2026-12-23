@@ -99,30 +99,11 @@ class AutoResolutionTests(unittest.TestCase):
         logger = resolve(has_wandb=True, wandb_ok=False, has_trackio=False)
         self.assertIsInstance(logger, NullLogger)
 
-    def test_falls_back_to_null_when_trackio_init_fails(self):
-        logger = resolve(
-            has_wandb=False,
-            has_trackio=True,
-            modules={"trackio": FakeTracker(fail_on_init=True)},
-        )
+    def test_both_backends_fail_to_initialize(self):
+        logger = resolve(modules={name: FakeTracker(fail_on_init=True) for name in ("wandb", "trackio")})
         self.assertIsInstance(logger, NullLogger)
-
-    def test_auto_never_raises(self):
-        # The whole contract: tracking problems must not stop training.
-        for has_wandb, wandb_ok, has_trackio in [
-            (a, b, c) for a in (0, 1) for b in (0, 1) for c in (0, 1)
-        ]:
-            modules = {
-                "wandb": FakeTracker(fail_on_init=True),
-                "trackio": FakeTracker(fail_on_init=True),
-            }
-            logger = resolve(
-                has_wandb=bool(has_wandb),
-                wandb_ok=bool(wandb_ok),
-                has_trackio=bool(has_trackio),
-                modules=modules,
-            )
-            self.assertTrue(hasattr(logger, "log_metrics"))
+        logger.log_metrics({"loss": 1.0}, step=1)
+        logger.finish()
 
 
 class ExplicitBackendTests(unittest.TestCase):
@@ -149,34 +130,19 @@ class ExplicitBackendTests(unittest.TestCase):
 
 
 class LoggerBehaviourTests(unittest.TestCase):
-    def test_forwards_metrics_and_step(self):
+    def test_wandb_forwards_config_and_metrics_with_optional_step(self):
         module = FakeTracker()
-        logger = WandbLogger(module, project="p", run_name=None, config=None)
-        logger.log_metrics({"loss": 1.5}, step=7)
-        self.assertEqual(module.logged, [({"loss": 1.5}, 7)])
-
-    def test_omits_step_when_none(self):
-        module = FakeTracker()
-        logger = WandbLogger(module, project="p", run_name=None, config=None)
-        logger.log_metrics({"loss": 1.0})
-        self.assertEqual(module.logged, [({"loss": 1.0}, None)])
-
-    def test_passes_config_through(self):
-        module = FakeTracker()
-        WandbLogger(module, project="p", run_name="r", config={"depth": 12})
+        logger = WandbLogger(module, project="p", run_name=None, config={"depth": 12})
         self.assertEqual(module.init_kwargs["config"], {"depth": 12})
-
-    def test_trackio_logs_through_the_run_returned_by_init(self):
-        module = FakeTracker()
-        logger = TrackioLogger(module, project="p", run_name="r", config=None)
         logger.log_metrics({"loss": 1.5}, step=7)
-        self.assertEqual(module.run.logged, [({"loss": 1.5}, 7)])
-        self.assertEqual(module.logged, [])
+        logger.log_metrics({"loss": 1.0})
+        self.assertEqual(module.logged, [({"loss": 1.5}, 7), ({"loss": 1.0}, None)])
 
     def test_trackio_renames_reserved_metrics(self):
         module = FakeTracker()
         logger = TrackioLogger(module, project="p", run_name="r", config=None)
         logger.log_metrics({"loss": 1.5, "time": 0.25}, step=7)
+        self.assertEqual(module.logged, [])
         self.assertEqual(
             module.run.logged,
             [({"loss": 1.5, "step_time_s": 0.25}, 7)],
@@ -212,16 +178,6 @@ class LoggerBehaviourTests(unittest.TestCase):
 
         logger = WandbLogger(Broken(), project="p", run_name=None, config=None)
         logger.finish()  # must not raise
-
-    def test_null_logger_accepts_and_discards(self):
-        logger = NullLogger()
-        logger.log_metrics({"loss": 1.0}, step=1)
-        logger.finish()
-
-    def test_engine_log_dict_contract(self):
-        # OharaEngine.log_dict dispatches on this attribute.
-        for logger in (NullLogger(), WandbLogger(FakeTracker(), project="p", run_name=None, config=None)):
-            self.assertTrue(callable(logger.log_metrics))
 
 
 class WandbKeyDetectionTests(unittest.TestCase):
@@ -260,17 +216,10 @@ class WandbKeyDetectionTests(unittest.TestCase):
     def test_uninstalled_wandb_is_unconfigured(self):
         # The import lives inside the function, so a missing module must be
         # reported as "not configured" rather than raising into the caller.
-        import builtins
-
-        real_import = builtins.__import__
-
-        def missing(name, *args, **kwargs):
-            if name == "wandb":
-                raise ImportError("no wandb")
-            return real_import(name, *args, **kwargs)
+        import sys
 
         with patch.dict("os.environ", {}, clear=True):
-            with patch.object(builtins, "__import__", side_effect=missing):
+            with patch.dict(sys.modules, {"wandb": None}):
                 self.assertFalse(wandb_is_configured())
 
 

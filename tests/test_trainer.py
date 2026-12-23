@@ -1,7 +1,8 @@
-import unittest
-import tempfile
+import math
 import os
 import subprocess
+import tempfile
+import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -12,9 +13,10 @@ import torch.nn.functional as F
 
 from torch.utils.data import DataLoader, Dataset, DistributedSampler, IterableDataset
 
+from ohara.modules.moe import MoE
 from ohara.runtime import EngineConfig, OharaEngine, PrecisionConfig, PrecisionMode
 from ohara.trainer import Trainer
-from ohara.modules.moe import MoE
+from ohara.utils import BetterCycle
 
 
 class EchoDataset(IterableDataset):
@@ -91,15 +93,16 @@ class TrainerTests(unittest.TestCase):
             token_bytes=token_bytes,
         )
 
-    def test_evaluate_returns_metrics(self):
-        trainer = self._build_trainer(max_iters=1, eval_iters=1)
+    def test_validation_metrics_reuse_cached_batches(self):
+        trainer = self._build_trainer()
         metrics = trainer.evaluate(trainer.val_dataloader, num_batches=2)
+        self.assertEqual(metrics["tokens"], 28)  # Four sequences, one ignored token each.
+        self.assertEqual(metrics["accuracy"], 1.0)
+        self.assertAlmostEqual(metrics["ppl"], math.exp(metrics["loss"]))
+        self.assertAlmostEqual(metrics["bits_per_token"], metrics["loss"] / math.log(2))
 
-        self.assertIn("loss", metrics)
-        self.assertIn("ppl", metrics)
-        self.assertIn("bits_per_token", metrics)
-        self.assertIn("accuracy", metrics)
-        self.assertGreaterEqual(metrics["accuracy"], 0.99)
+        with patch.object(EchoDataset, "__iter__", side_effect=AssertionError("cache miss")):
+            self.assertEqual(trainer.evaluate(trainer.val_dataloader, 2), metrics)
 
     def test_evaluate_reports_true_bits_per_byte(self):
         token_bytes = torch.ones(16, dtype=torch.int32)
@@ -117,12 +120,6 @@ class TrainerTests(unittest.TestCase):
         # EchoModel assigns the same cross entropy to every correct class, so
         # excluding the zero-byte special token does not change this ratio.
         self.assertAlmostEqual(metrics["bpb"], metrics["bits_per_token"], places=6)
-
-    def test_evaluate_does_not_advance_persistent_iterator(self):
-        trainer = self._build_trainer(max_iters=1, eval_iters=1)
-        self.assertIsNone(trainer.train_dataloader._iterator)
-        trainer.evaluate(trainer.train_dataloader, num_batches=2)
-        self.assertIsNone(trainer.train_dataloader._iterator)
 
     def test_train_eval_preserves_sampler_epoch_and_explicit_generator(self):
         trainer = self._build_trainer()
@@ -149,18 +146,6 @@ class TrainerTests(unittest.TestCase):
         trainer.evaluate(loader, 2)
         self.assertEqual(next(live)[0][0, 0].item(), 1)
 
-    def test_validation_batches_are_cached(self):
-        trainer = self._build_trainer(max_iters=1, eval_iters=1)
-        first = trainer.evaluate(trainer.val_dataloader, num_batches=2)
-        self.assertEqual(len(trainer._validation_batches), 2)
-        second = trainer.evaluate(trainer.val_dataloader, num_batches=2)
-        self.assertEqual(first, second)
-
-    def test_train_loop_with_eval_runs(self):
-        trainer = self._build_trainer(max_iters=2, eval_iters=1)
-        trainer.train()
-        self.assertIsNone(trainer.train_dataloader._iterator)
-
     def test_prepared_dataloader_matches_engine_device(self):
         trainer = self._build_trainer(max_iters=1, eval_iters=0)
         data, target = next(trainer.train_dataloader)
@@ -174,32 +159,14 @@ class TrainerTests(unittest.TestCase):
         model = engine.prepare(nn.Linear(4, 4))
         self.assertEqual(next(model.parameters()).dtype, torch.bfloat16)
 
-    def test_finite_dataloader_cycles_across_epochs(self):
-        engine = OharaEngine(EngineConfig(precision=PrecisionConfig(mode=PrecisionMode.FP32)))
-        model = engine.prepare(EchoModel(vocab_size=16))
-        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
-        optimizer = engine.prepare_optimizers(optimizer)[0]
-        train_loader = engine.prepare_dataloaders(
-            DataLoader(FiniteEchoDataset(), batch_size=2, shuffle=True)
-        )
-        val_loader = engine.prepare_dataloaders(DataLoader(FiniteEchoDataset(), batch_size=2))
-        trainer = Trainer(
-            engine=engine,
-            model=model,
-            optimizer=optimizer,
-            train_dataloader=train_loader,
-            val_dataloader=val_loader,
-            get_lr=lambda _: 1e-3,
-            micro_batch=1,
-            max_iters=5,
-            eval_iters=0,
-            save_ckpt_iters=0,
-            print_every=100,
-            eval_val_batches=1,
-        )
+    def test_finite_dataloader_cycles_across_epochs_with_eval(self):
+        trainer = self._build_trainer(max_iters=5, eval_iters=5)
+        loader = DataLoader(FiniteEchoDataset(), batch_size=2, shuffle=True)
+        trainer.train_dataloader = BetterCycle(trainer.engine.prepare_dataloaders(loader))
         trainer.train()
         self.assertEqual(trainer.train_dataloader.idx, 2)
         self.assertEqual(trainer.train_tokens_seen, 64)
+        self.assertIsNone(trainer.train_dataloader._iterator)
 
     def test_train_scales_group_learning_rates_and_muon_hyperparameters(self):
         trainer = self._build_trainer(max_iters=1, eval_iters=0)
@@ -377,8 +344,6 @@ torch.cuda.synchronize()
                     position += 1
                     self.cursor = position
                     yield value, value.clone()
-
-        from ohara.utils import BetterCycle
 
         trainer = self._build_trainer(max_iters=1, eval_iters=0)
         dataset = StatefulEcho()

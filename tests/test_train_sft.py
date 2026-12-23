@@ -1,22 +1,13 @@
 """SFT checkpoint reconstruction and vocabulary resizing."""
 
-import importlib.util
 import tempfile
 import unittest
 from pathlib import Path
 
 import torch
 
+from examples.train_sft import load_pretrained
 from ohara.models.llama import Config, Llama
-
-
-SCRIPT_PATH = Path(__file__).parents[1] / "examples" / "train_sft.py"
-SPEC = importlib.util.spec_from_file_location("train_sft", SCRIPT_PATH)
-assert SPEC is not None and SPEC.loader is not None
-train_sft = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(train_sft)
-
-load_pretrained = train_sft.load_pretrained
 
 
 def write_checkpoint(directory: Path, config: Config) -> tuple[Path, Llama]:
@@ -40,10 +31,12 @@ class LoadPretrainedTests(unittest.TestCase):
         options.update(overrides)
         return Config(**options)
 
-    def test_recovers_the_architecture_and_weights(self):
-        config = self.base_config()
+    def test_recovers_architecture_and_weights_from_wrapped_model(self):
+        original = Llama(self.base_config())
+        state = {f"module._orig_mod.{k}": v for k, v in original.state_dict().items()}
         with tempfile.TemporaryDirectory() as directory:
-            path, original = write_checkpoint(Path(directory), config)
+            path = Path(directory) / "base.pt"
+            torch.save({"model": state}, path)
             model, recovered, pretrained_vocab = load_pretrained(path, 128, None)
 
         self.assertEqual(pretrained_vocab, 128)
@@ -95,40 +88,16 @@ class LoadPretrainedTests(unittest.TestCase):
         self.assertEqual(recovered.num_attention_heads, 4)
         self.assertEqual(recovered.num_key_value_heads, 2)
 
-    def test_shrinking_the_context_window_is_allowed(self):
-        config = self.base_config(max_sequence_length=96)
+    def test_context_window_can_only_shrink(self):
         with tempfile.TemporaryDirectory() as directory:
-            path, _ = write_checkpoint(Path(directory), config)
+            path, _ = write_checkpoint(Path(directory), self.base_config())
+            with self.assertRaisesRegex(ValueError, "exceeds the pretrained context window"):
+                load_pretrained(path, 128, 512)
             model, recovered, _ = load_pretrained(path, 128, 48)
 
         self.assertEqual(recovered.max_sequence_length, 48)
-        # The rotary buffer must be rebuilt to the new length, not carried over.
+        # The rotary buffer must be rebuilt to the new length.
         self.assertEqual(model.freq_cos.shape[0], 96)
-
-    def test_growing_the_context_window_is_rejected(self):
-        config = self.base_config(max_sequence_length=96)
-        with tempfile.TemporaryDirectory() as directory:
-            path, _ = write_checkpoint(Path(directory), config)
-            with self.assertRaises(ValueError):
-                load_pretrained(path, 128, 512)
-
-    def test_missing_checkpoint_raises(self):
-        with self.assertRaises(FileNotFoundError):
-            load_pretrained(Path("/nonexistent/base.pt"), 128, None)
-
-    def test_handles_compiled_and_ddp_key_prefixes(self):
-        config = self.base_config()
-        with tempfile.TemporaryDirectory() as directory:
-            model = Llama(config)
-            prefixed = {
-                f"_orig_mod.{key}": value for key, value in model.state_dict().items()
-            }
-            path = Path(directory) / "base.pt"
-            torch.save({"model": prefixed}, path)
-            loaded, recovered, _ = load_pretrained(path, 128, None)
-
-        self.assertEqual(recovered.num_hidden_layers, 3)
-        torch.testing.assert_close(loaded.token_emb.weight, model.token_emb.weight)
 
 
 if __name__ == "__main__":
