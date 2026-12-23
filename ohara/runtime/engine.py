@@ -59,6 +59,16 @@ def _to_reduce_op(reduce_type: ReduceType) -> Any:
     raise ValueError(f"Unsupported reduce type: {reduce_type}")
 
 
+def _save_checkpoint_file(path: Path, state: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.tmp-{os.getpid()}")
+    try:
+        torch.save(state, temporary)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def _checkpoint_to_dtensor(tensor: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
     """Slice a portable CPU checkpoint before allocating its local device shard."""
     from torch.distributed.tensor import DTensor, Replicate, Shard
@@ -622,15 +632,22 @@ class OharaEngine:
             # Only rank zero assembles full host tensors. Other ranks keep at
             # most their local CPU shard during each model/optimizer gather.
             state = materialize(state)
+
+        # All ranks must learn the outcome before they continue. A barrier
+        # after a failed write would leave peers waiting for rank zero.
+        cause = None
+        failure = None
         if self.is_global_zero:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            temporary = path.with_name(f".{path.name}.tmp-{os.getpid()}")
             try:
-                torch.save(state, temporary)
-                os.replace(temporary, path)
-            finally:
-                temporary.unlink(missing_ok=True)
-        self.barrier()
+                _save_checkpoint_file(path, state)
+            except Exception as exc:
+                if not dist.is_initialized() or dist.get_world_size() == 1:
+                    raise
+                cause = exc
+                failure = f"checkpoint save failed on rank 0 for {path}: {type(exc).__name__}: {exc}"
+        failure = self.broadcast(failure)
+        if failure is not None:
+            raise RuntimeError(failure) from cause
 
     def load(self, path: str | Path, state: dict[str, Any] | None = None) -> dict[str, Any]:
         path = Path(path)

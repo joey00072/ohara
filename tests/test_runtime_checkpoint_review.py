@@ -1,8 +1,11 @@
+from datetime import timedelta
 from unittest.mock import patch
 from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 
 from ohara.runtime import EngineConfig, OharaEngine, PrecisionConfig, PrecisionMode
 from ohara.runtime.engine import _checkpoint_to_dtensor
@@ -48,6 +51,42 @@ def test_checkpoint_precision_mismatch_and_legacy_compatibility(tmp_path):
 def test_checkpoint_engine_key_is_reserved(tmp_path):
     with pytest.raises(ValueError, match="reserved"):
         OharaEngine().save(tmp_path / "checkpoint.pt", {"_ohara_engine": {}})
+
+
+def _checkpoint_write_failure_worker(rank, directory):
+    dist.init_process_group(
+        "gloo", init_method=(directory / "rendezvous").as_uri(),
+        rank=rank, world_size=2, timeout=timedelta(seconds=20),
+    )
+    try:
+        engine = OharaEngine()
+        engine.launch()
+        path = directory / "checkpoint.pt"
+        engine.save(path, {"step": 1})
+        with patch("ohara.runtime.engine.os.replace", side_effect=OSError("disk full")):
+            with pytest.raises(RuntimeError, match="rank 0.*disk full"):
+                engine.save(path, {"step": 2})
+        assert engine.load(path)["step"] == 1
+        assert not list(directory.glob(".checkpoint.pt.tmp-*"))
+
+        # Fail before creating the temporary file, then retry on the same group.
+        with pytest.raises(RuntimeError, match="rank 0.*FileExistsError"):
+            engine.save(path / "invalid.pt", {"step": 2})
+        engine.save(path, {"step": 3})
+        assert engine.load(path)["step"] == 3
+    finally:
+        dist.destroy_process_group()
+
+
+def test_distributed_checkpoint_write_errors_reach_every_rank(tmp_path):
+    mp.spawn(_checkpoint_write_failure_worker, args=(tmp_path,), nprocs=2)
+
+
+def test_single_process_checkpoint_preserves_original_error(tmp_path):
+    with patch("ohara.runtime.engine.os.replace", side_effect=OSError("disk full")):
+        with pytest.raises(OSError, match="disk full"):
+            OharaEngine().save(tmp_path / "checkpoint.pt", {"step": 1})
+    assert not list(tmp_path.iterdir())
 
 
 def test_preinitialized_distributed_launch_selects_local_cuda_device(monkeypatch):
