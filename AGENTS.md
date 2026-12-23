@@ -9,7 +9,7 @@ directly (`.venv/bin/python`).
 uv sync                # install/update the environment
 uv run python ...      # run a script
 uv run pytest          # tests
-uv run ruff check .    # lint (experiments/ is excluded on purpose)
+uv run ruff check .    # lint
 ```
 
 ## ref/ is read-only

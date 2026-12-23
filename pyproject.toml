@@ -55,9 +55,6 @@ constraint-dependencies = [
 [tool.ruff]
 line-length = 100
 target-version = "py311"
-# experiments/ holds frozen per-paper research snapshots. They are meant to be
-# read and copied as-is, so they are not held to the library's lint rules.
-extend-exclude = ["experiments"]
 
 [tool.ruff.lint]
 preview = true

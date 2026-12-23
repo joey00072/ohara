@@ -51,12 +51,12 @@ for your own data, multiple GPUs, and resuming runs. Each script accepts `--help
 | [ohara/adaptor/lora.py](./ohara/adaptor/lora.py) | LoRA replacement, freezing, and merging. |
 | [examples/](./examples/) | Command-line entrypoints for training, evaluation, and export. |
 | [tests/](./tests/) | Unit, integration, and distributed regression tests. |
-| [docs/](./docs/README.md) | Usage guides, paper notes, and archived reviews. |
-| [experiments/](./experiments/) | Frozen per-paper research snapshots. |
+| [docs/](./docs/README.md) | Pretraining, Qwen3.8, and model comparison guides. |
 
 The [speedrun script](./runs/speedrun.sh) runs data preparation through chat.
-See [the guides](./docs/README.md) for pretraining, Qwen3.8, and model comparisons.
-`ref/` contains local read-only reference clones, not package dependencies.
+
+[Research experiments](https://github.com/joey00072/ohara/tree/40eb3b97c29389052827bd1d414eef55184ca398/experiments) and
+[paper notes](https://github.com/joey00072/ohara/tree/40eb3b97c29389052827bd1d414eef55184ca398/docs/notes) are archived at `40eb3b9`.
 
 ## Development
 

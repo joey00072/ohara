@@ -28,7 +28,7 @@ wheels/
 .mypy_cache/
 .pytest_cache/
 .ruff_cache/
-.venv/
+.venv
 .coverage
 htmlcov/
 .idea/
