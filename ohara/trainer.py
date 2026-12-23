@@ -16,7 +16,7 @@ import torch.distributed as dist
 from typing import Any, Callable, Mapping, Protocol
 
 from ohara.utils import BetterCycle
-from ohara.data_resume import capture_input_state
+from ohara.data_resume import capture_input_state, unwrap_dataloader
 
 from torch.utils.data import DataLoader
 
@@ -295,6 +295,18 @@ class Trainer:
     @torch.no_grad()
     def evaluate(self, dataloader: DataLoader, num_batches: int) -> dict[str, float]:
         source = dataloader.iterable if isinstance(dataloader, BetterCycle) else dataloader
+        # Evaluation already moves each batch to the device. Iterating the
+        # engine wrapper here would also advance the training sampler epoch.
+        source = unwrap_dataloader(source)
+        if isinstance(source, DataLoader) and source.persistent_workers:
+            # DataLoader.__iter__ resets its cached worker iterator in place.
+            source = copy.copy(source)
+            source._iterator = None
+        generators = {
+            gen: gen.get_state()
+            for obj in (source, getattr(source, "sampler", None))
+            if isinstance(gen := getattr(obj, "generator", None), torch.Generator)
+        }
         dataset = getattr(source, "dataset", None)
         save_state = getattr(dataset, "state_dict", None)
         load_state = getattr(dataset, "load_state_dict", None)
@@ -311,8 +323,10 @@ class Trainer:
         cpu_rng = torch.get_rng_state()
         cuda_rng = torch.cuda.get_rng_state_all() if torch.cuda.is_initialized() else None
         try:
-            return self._evaluate(dataloader, num_batches)
+            return self._evaluate(source, num_batches, is_validation=dataloader is self.val_dataloader)
         finally:
+            for generator, rng_state in generators.items():
+                generator.set_state(rng_state)
             if state is not None:
                 load_state(state)
             torch.set_rng_state(cpu_rng)
@@ -320,12 +334,13 @@ class Trainer:
                 torch.cuda.set_rng_state_all(cuda_rng)
             self.model.train(was_training)
 
-    def _evaluate(self, dataloader: DataLoader, num_batches: int) -> dict[str, float]:
+    def _evaluate(
+        self, source: DataLoader, num_batches: int, *, is_validation: bool
+    ) -> dict[str, float]:
         was_training = self.model.training
         self.model.eval()
 
         requested_batches = max(1, int(num_batches))
-        is_validation = dataloader is self.val_dataloader
         use_cache = is_validation and len(self._validation_batches) >= requested_batches
         if use_cache:
             evaluation_iterator = iter(self._validation_batches[:requested_batches])
@@ -333,7 +348,6 @@ class Trainer:
             # Do not advance persistent data iterators during evaluation. The
             # validation prefix is cached after tokenization/device transfer so
             # later evaluations are comparable and require no network access.
-            source = dataloader.iterable if isinstance(dataloader, BetterCycle) else dataloader
             evaluation_iterator = BetterCycle(source)
             if is_validation:
                 self._validation_batches = [

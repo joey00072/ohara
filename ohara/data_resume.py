@@ -8,7 +8,8 @@ import re
 from pathlib import Path
 
 
-def _loader(loader):
+def unwrap_dataloader(loader):
+    """Return the underlying loader without advancing the engine's sampler epoch."""
     while hasattr(loader, "dataloader"):
         loader = loader.dataloader
     return loader
@@ -93,7 +94,7 @@ def _contract(loader, *, gradient_accumulation_steps, data_rank, data_world_size
 
 
 def capture_input_state(loader, *, gradient_accumulation_steps, data_rank, data_world_size):
-    loader = _loader(loader)
+    loader = unwrap_dataloader(loader)
     if loader.num_workers:
         return {
             "version": 1,
@@ -138,7 +139,7 @@ def capture_input_state(loader, *, gradient_accumulation_steps, data_rank, data_
 
 
 def restore_input_state(loader, state, *, gradient_accumulation_steps, data_rank, data_world_size):
-    loader = _loader(loader)
+    loader = unwrap_dataloader(loader)
     if not state or state.get("version") != 1:
         raise ValueError(
             "checkpoint lacks a validated input contract; legacy exact resume is unsupported"

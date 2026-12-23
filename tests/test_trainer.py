@@ -10,7 +10,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from torch.utils.data import DataLoader, Dataset, IterableDataset
+from torch.utils.data import DataLoader, Dataset, DistributedSampler, IterableDataset
 
 from ohara.runtime import EngineConfig, OharaEngine, PrecisionConfig, PrecisionMode
 from ohara.trainer import Trainer
@@ -123,6 +123,31 @@ class TrainerTests(unittest.TestCase):
         self.assertIsNone(trainer.train_dataloader._iterator)
         trainer.evaluate(trainer.train_dataloader, num_batches=2)
         self.assertIsNone(trainer.train_dataloader._iterator)
+
+    def test_train_eval_preserves_sampler_epoch_and_explicit_generator(self):
+        trainer = self._build_trainer()
+        dataset = FiniteEchoDataset()
+        generator = torch.Generator().manual_seed(42)
+        sampler = DistributedSampler(dataset, num_replicas=1, rank=0, shuffle=True)
+        loader = trainer.engine.prepare_dataloaders(
+            DataLoader(dataset, sampler=sampler, generator=generator)
+        )
+        next(iter(loader))
+        state = generator.get_state()
+        trainer.evaluate(loader, 1)
+        self.assertEqual((loader.epoch, sampler.epoch), (1, 0))
+        self.assertTrue(torch.equal(generator.get_state(), state))
+
+    def test_train_eval_does_not_reset_active_workers(self):
+        with patch("torch.cuda.is_available", return_value=False):
+            trainer = self._build_trainer()
+        loader = trainer.engine.prepare_dataloaders(
+            DataLoader(FiniteEchoDataset(), num_workers=1, persistent_workers=True)
+        )
+        live = iter(loader)
+        self.assertEqual(next(live)[0][0, 0].item(), 0)
+        trainer.evaluate(loader, 2)
+        self.assertEqual(next(live)[0][0, 0].item(), 1)
 
     def test_validation_batches_are_cached(self):
         trainer = self._build_trainer(max_iters=1, eval_iters=1)
