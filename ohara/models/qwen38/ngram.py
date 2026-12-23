@@ -60,6 +60,8 @@ class NGram(nn.Module):
         )
 
     def indices(self, tokens):
+        # A scalar multiplier inherits the tensor's integer width in PyTorch.
+        tokens = tokens.long()
         positions = torch.arange(tokens.size(1), device=tokens.device)[None, :]
         eos = torch.where(tokens == self.cfg.eos_token_id, positions, -1)
         starts = F.pad(eos.cummax(1).values[:, :-1], (1, 0), value=-1) + 1

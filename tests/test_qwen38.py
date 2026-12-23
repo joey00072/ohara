@@ -84,6 +84,14 @@ def test_delta_chunked_state_matches_one_pass():
         torch.testing.assert_close(actual, reference)
 
 
+@torch.no_grad()
+def test_ngram_indices_and_logits_are_independent_of_token_id_width():
+    model = Qwen38(tiny()).eval()
+    tokens = torch.tensor([[1, 2, 255, 0, 4, 5, 6, 7]], dtype=torch.int64)
+    torch.testing.assert_close(model.ngram.indices(tokens.int()), model.ngram.indices(tokens))
+    torch.testing.assert_close(model(tokens.int()).logits, model(tokens).logits)
+
+
 def test_causality_ngram_boundaries_and_all_components_train():
     torch.manual_seed(8)
     model = Qwen38(tiny()).eval()
