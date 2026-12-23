@@ -21,3 +21,4 @@ These record findings and validation at specific revisions, not current bugs:
 
 - [September 8 code review](archive/code-review-2026-09-08.md)
 - [September 9 TorchTitan comparison](archive/torchtitan-comparison-2026-09-09.md)
+- [December 24 TorchTitan comparison](archive/torchtitan-comparison-2026-12-24.md)
