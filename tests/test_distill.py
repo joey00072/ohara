@@ -1,10 +1,13 @@
 """Loss/gradient equivalence and real cache alignment regressions."""
+import math
 from types import SimpleNamespace
 
 import pytest
 import torch
 
+from examples.train_distill import evaluate
 from ohara.distill import DistillTokenBinDataset, build_teacher_cache, distillation_loss
+from ohara.runtime import OharaEngine
 from ohara.tokenbin import TokenBinDataset, write_token_bin
 
 
@@ -78,6 +81,49 @@ def test_cache_alignment_vocabulary_and_corpus_identity(tmp_path):
     write_token_bin(["ponmlkjihgfedcb"], Tokenizer(), path, log=False)
     with pytest.raises(ValueError, match="different token bin"):
         DistillTokenBinDataset(path, prefix, max_length=3)
+
+
+def test_eval_distinguishes_ignored_and_zero_byte_targets():
+    model = torch.nn.Identity()
+    logits = torch.tensor([[[0., 0.], [0., math.log(3)], [0., 0.]]])
+    # A one-byte token with p=1/2 and a special token with p=1/4.
+    loader = [(logits, torch.tensor([[1, 0, -1]]))]
+    metrics = evaluate(model, loader, OharaEngine(), torch.tensor([0, 1]), 1)
+    assert metrics["loss"] == pytest.approx(math.log(8) / 2)
+    assert metrics["bpb"] == pytest.approx(1.0)
+    assert metrics["accuracy"] == 0.0
+    assert model.training
+
+
+def test_eval_reduces_counts_before_division(monkeypatch):
+    engine = OharaEngine()
+    model = torch.nn.Identity().eval()
+    loader = [(torch.zeros(1, 2, 2), torch.tensor([[0, -1]]))]
+
+    def reduce(totals, op):
+        assert op == "sum"
+        # The second rank has two valid one-byte targets and one correct prediction.
+        return totals + totals.new_tensor([2 * math.log(2), 2, 1, 2 * math.log(2), 2])
+
+    monkeypatch.setattr(engine, "all_reduce", reduce)
+    metrics = evaluate(model, loader, engine, torch.tensor([0, 1]), 1)
+    assert metrics["accuracy"] == pytest.approx(2 / 3)
+    assert metrics["bpb"] == pytest.approx(1.0)
+    assert metrics["ppl"] == pytest.approx(2.0)
+    assert not model.training
+
+
+def test_eval_empty_masks_and_no_bytes():
+    model = torch.nn.Identity()
+    logits = torch.zeros(1, 1, 2)
+    byte_counts = torch.tensor([0, 1])
+    engine = OharaEngine()
+    metrics = evaluate(model, [(logits, torch.tensor([[0]]))], engine, byte_counts, 1)
+    assert metrics["bpb"] == math.inf
+    assert metrics["accuracy"] == 1.0
+    with pytest.raises(RuntimeError, match="no valid target"):
+        evaluate(model, [(logits, torch.tensor([[-1]]))], engine, byte_counts, 1)
+    assert model.training
 
 
 def test_training_accumulation_matches_full_batch(tmp_path, monkeypatch):

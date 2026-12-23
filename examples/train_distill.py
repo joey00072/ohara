@@ -22,6 +22,7 @@ import time
 from pathlib import Path
 
 import torch
+import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
 from ohara.distill import DistillTokenBinDataset, TeacherCache, distillation_loss, hard_label_loss
@@ -105,35 +106,42 @@ def parse_args() -> argparse.Namespace:
 def evaluate(model, loader, engine, token_bytes, batches: int) -> dict[str, float]:
     """Pure cross-entropy on held-out data, so both arms are measured identically."""
     was_training = model.training
+    totals = torch.zeros(5, device=engine.device, dtype=torch.float64)
+    total_nats, total_tokens, total_correct, total_bpb_nats, total_bytes = totals.unbind()
     model.eval()
-    total_nats = torch.zeros((), device=engine.device, dtype=torch.float64)
-    total_tokens = torch.zeros((), device=engine.device, dtype=torch.float64)
-    total_bytes = torch.zeros((), device=engine.device, dtype=torch.float64)
+    try:
+        iterator = iter(loader)
+        for _ in range(batches):
+            data, target = engine.to_device(next(iterator))
+            with engine.autocast_context():
+                logits = model(data).flatten(0, 1).float()
+            if token_bytes.numel() < logits.size(-1):
+                raise ValueError("token_bytes is smaller than the model vocabulary")
+            target = target.reshape(-1)
+            valid = target != -1
+            losses = F.cross_entropy(logits, target, ignore_index=-1, reduction="none")
+            total_nats += losses.sum()
+            total_tokens += valid.sum()
+            total_correct += (logits.argmax(-1).eq(target) & valid).sum()
+            del logits
 
-    iterator = iter(loader)
-    for _ in range(batches):
-        data, target = engine.to_device(next(iterator))
-        with engine.autocast_context():
-            logits = model(data)
-        loss, count = hard_label_loss(logits, target)
-        total_nats += loss.double()
-        total_tokens += count.double()
-        total_bytes += token_bytes[target.reshape(-1)].sum().double()
+            # As in Trainer, special tokens contribute to CE and accuracy only.
+            byte_counts = token_bytes[target.masked_fill(~valid, 0)]
+            count_for_bpb = valid & byte_counts.gt(0)
+            total_bpb_nats += losses[count_for_bpb].sum()
+            total_bytes += byte_counts[count_for_bpb].sum()
+    finally:
+        model.train(was_training)
 
-    if was_training:
-        model.train()
-    total_nats = engine.all_reduce(total_nats, "sum")
-    total_tokens = engine.all_reduce(total_tokens, "sum")
-    total_bytes = engine.all_reduce(total_bytes, "sum")
-    tokens = float(total_tokens)
-    nats = float(total_nats)
-    byte_count = float(total_bytes)
-    mean = nats / max(tokens, 1.0)
+    nats, tokens, correct, bpb_nats, byte_count = engine.all_reduce(totals, "sum").tolist()
+    if tokens <= 0:
+        raise RuntimeError("evaluation produced no valid target tokens")
+    mean = nats / tokens
     return {
         "loss": mean,
         "ppl": math.exp(min(mean, 60.0)),
-        "bpb": nats / (math.log(2) * byte_count) if byte_count > 0 else float("nan"),
-        "accuracy": float("nan"),
+        "bpb": bpb_nats / (math.log(2) * byte_count) if byte_count > 0 else float("inf"),
+        "accuracy": correct / tokens,
     }
 
 
@@ -244,7 +252,8 @@ def run() -> None:
 
     initial = evaluate(model, val_loader, engine, token_bytes, args.eval_batches)
     if engine.is_global_zero:
-        print(f"starting val_loss={initial['loss']:.4f} val_bpb={initial['bpb']:.4f}", flush=True)
+        print(f"starting val_loss={initial['loss']:.4f} val_bpb={initial['bpb']:.4f} "
+              f"val_acc={initial['accuracy']:.4f}", flush=True)
 
     train_iter = iter(train_loader)
     started = time.perf_counter()
@@ -304,12 +313,13 @@ def run() -> None:
                 print(
                     f"iter: {step} | val_loss: {metrics['loss']:.4f} | "
                     f"val_ppl: {metrics['ppl']:.2f} | val_bpb: {metrics['bpb']:.4f} | "
-                    f"val_acc: 0.0000",
+                    f"val_acc: {metrics['accuracy']:.4f}",
                     flush=True,
                 )
                 if tracker:
                     tracker.log_metrics(
-                        {"validation_loss": metrics["loss"], "validation_bpb": metrics["bpb"]},
+                        {"validation_loss": metrics["loss"], "validation_bpb": metrics["bpb"],
+                         "validation_accuracy": metrics["accuracy"]},
                         step=step,
                     )
 
@@ -317,7 +327,7 @@ def run() -> None:
     final = evaluate(model, val_loader, engine, token_bytes, args.eval_batches)
     if engine.is_global_zero:
         print(f"final val_loss={final['loss']:.4f} val_bpb={final['bpb']:.4f} "
-              f"train_time_sec={wall:.0f}", flush=True)
+              f"val_acc={final['accuracy']:.4f} train_time_sec={wall:.0f}", flush=True)
         Path(args.checkpoint_path).parent.mkdir(parents=True, exist_ok=True)
         torch.save({"model": raw_model.state_dict(), "model_config": asdict(config),
                     "idx": args.max_iters}, args.checkpoint_path)
@@ -325,6 +335,7 @@ def run() -> None:
             Path(args.result_json).write_text(
                 json.dumps({"distill_alpha": args.distill_alpha, "vocab_size": vocab_size,
                             "val_loss": final["loss"], "val_bpb": final["bpb"],
+                            "val_accuracy": final["accuracy"],
                             "max_iters": args.max_iters, "train_time_sec": wall}, indent=2) + "\n",
                 encoding="utf-8",
             )
