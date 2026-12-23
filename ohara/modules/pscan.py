@@ -23,17 +23,12 @@
 # This file is taken from https://github.com/alxndrTL/mamba.py/tree/main
 # curtosy of @AlexandreTL2 https://twitter.com/AlexandreTL2/
 
+"""Blelloch parallel scan in PyTorch."""
+
 import math
 
 import torch
 import torch.nn.functional as F
-
-"""
-
-An implementation of the parallel scan operation in PyTorch (Blelloch version).
-Please see docs/pscan.ipynb for a detailed explanation of what happens here.
-
-"""
 
 
 def npo2(len):

@@ -23,6 +23,11 @@
 # This file is taken from https://github.com/alxndrTL/mamba.py/tree/main
 # curtosy of @AlexandreTL2 https://twitter.com/AlexandreTL2/
 
+"""PyTorch Mamba with parallel and sequential selective scans.
+
+Based on mamba_simple.py and @johnma2006's mamba-minimal.
+"""
+
 from __future__ import annotations
 
 import math
@@ -34,25 +39,6 @@ import torch.nn.functional as F
 
 from ohara.modules.norm import RMSNorm
 from ohara.modules.pscan import pscan
-
-"""
-
-This file closely follows the mamba_simple.py from the official Mamba implementation, and the mamba-minimal by @johnma2006.
-The major differences are :
--the convolution is done with torch.nn.Conv1d
--the selective scan is done in PyTorch
-
-A sequential version of the selective scan is also available for comparison.
-
-- A Mamba model is composed of several layers, which are ResidualBlock.
-- A ResidualBlock is composed of a MambaBlock, a normalization, and a residual connection : ResidualBlock(x) = mamba(norm(x)) + x
-- This leaves us with the MambaBlock : its input x is (B, L, D) and its outputs y is also (B, L, D) (B=batch size, L=seq len, D=model dim).
-First, we expand x into (B, L, 2*ED) (where E is usually 2) and split it into x and z, each (B, L, ED).
-Then, we apply the short 1d conv to x, followed by an activation function (silu), then the SSM.
-We then multiply it by silu(z).
-See Figure 3 of the paper (page 8) for a visual representation of a MambaBlock.
-
-"""
 
 
 @dataclass
@@ -89,27 +75,15 @@ class Mamba(nn.Module):
         self.config = config
 
         self.layers = nn.ModuleList([ResidualBlock(config) for _ in range(config.n_layers)])
-        # self.norm_f = RMSNorm(config.d_model)
 
     def forward(self, x):
-        # x : (B, L, D)
-
-        # y : (B, L, D)
-
         for layer in self.layers:
             x = layer(x)
-
-        # x = self.norm_f(x)
 
         return x
 
     def step(self, x, caches):
-        # x : (B, L, D)
-        # caches : [cache(layer) for all layers], cache : (h, inputs)
-
-        # y : (B, L, D)
-        # caches : [cache(layer) for all layers], cache : (h, inputs)
-
+        """Process one (batch, dim) input and update each layer's cache."""
         for i, layer in enumerate(self.layers):
             x, caches[i] = layer.step(x, caches[i])
 
@@ -124,25 +98,11 @@ class ResidualBlock(nn.Module):
         self.norm = RMSNorm(config.d_model)
 
     def forward(self, x):
-        # x : (B, L, D)
-
-        # output : (B, L, D)
-
-        output = self.mixer(self.norm(x)) + x
-        return output
+        return self.mixer(self.norm(x)) + x
 
     def step(self, x, cache):
-        # x : (B, D)
-        # cache : (h, inputs)
-        # h : (B, ED, N)
-        # inputs: (B, ED, d_conv-1)
-
-        # output : (B, D)
-        # cache : (h, inputs)
-
         output, cache = self.mixer.step(self.norm(x), cache)
-        output = output + x
-        return output, cache
+        return output + x, cache
 
 
 class MambaBlock(nn.Module):
@@ -169,7 +129,6 @@ class MambaBlock(nn.Module):
         # projects Δ from dt_rank to d_inner
         self.dt_proj = nn.Linear(config.dt_rank, config.d_inner, bias=True)
 
-        # dt initialization
         # dt weights
         dt_init_std = config.dt_rank**-0.5 * config.dt_scale
         if config.dt_init == "constant":
@@ -189,24 +148,16 @@ class MambaBlock(nn.Module):
         )  # inverse of softplus: https://github.com/pytorch/pytorch/issues/72759
         with torch.no_grad():
             self.dt_proj.bias.copy_(inv_dt)
-        # self.dt_proj.bias._no_reinit = True # initialization would set all Linear.bias to zero, need to mark this one as _no_reinit
-        # todo : explain why removed
 
         # S4D real initialization
         A = torch.arange(1, config.d_state + 1, dtype=torch.float32).repeat(config.d_inner, 1)
-        self.A_log = nn.Parameter(
-            torch.log(A)
-        )  # why store A in log ? to keep A < 0 (cf -torch.exp(...)) ? for gradient stability ?
+        self.A_log = nn.Parameter(torch.log(A))
         self.D = nn.Parameter(torch.ones(config.d_inner))
 
         # projects block output from ED back to D
         self.out_proj = nn.Linear(config.d_inner, config.d_model, bias=config.bias)
 
     def forward(self, x):
-        # x : (B, L, D)
-
-        # y : (B, L, D)
-
         _, L, _ = x.shape
 
         xz = self.in_proj(x)  # (B, L, 2*ED)
@@ -229,13 +180,8 @@ class MambaBlock(nn.Module):
         return output
 
     def ssm(self, x):
-        # x : (B, L, ED)
-
-        # y : (B, L, ED)
-
         A = -torch.exp(self.A_log.float())  # (ED, N)
         D = self.D.float()
-        # TODO remove .float()
 
         deltaBC = self.x_proj(x)  # (B, L, dt_rank+2*N)
 
@@ -310,37 +256,11 @@ class MambaBlock(nn.Module):
 
         return y
 
-    # -------------------------- inference -------------------------- #
-    """
-    Concerning auto-regressive inference
-
-    The cool part of using Mamba : inference is constant wrt to sequence length
-    We just have to keep in cache, for each layer, two things :
-    - the hidden state h (which is (B, ED, N)), as you typically would when doing inference with a RNN
-    - the last d_conv-1 inputs of the layer, to be able to compute the 1D conv which is a convolution over the time dimension
-      (d_conv is fixed so this doesn't incur a growing cache as we progress on generating the sequence)
-      (and d_conv is usually very small, like 4, so we just have to "remember" the last 3 inputs)
-
-    Concretely, these two quantities are put inside a cache tuple, and are named h and inputs respectively.
-    h is (B, ED, N), and inputs is (B, ED, d_conv-1)
-    The MambaBlock.step() receives this cache, and, along with outputing the output, alos outputs the updated cache for the next call.
-
-    The cache object is initialized as follows : (None, torch.zeros()).
-    When h is None, the selective scan function detects it and start with h=0.
-    The torch.zeros() isn't a problem (it's same as just feeding the input, because the conv1d is padded)
-
-    As we need one such cache variable per layer, we store a caches object, which is simply a list of cache object. (See mamba_lm.py)
-    """
-
     def step(self, x, cache):
-        # x : (B, D)
-        # cache : (h, inputs)
-        # h : (B, ED, N)
-        # inputs : (B, ED, d_conv-1)
+        """Cache the recurrent state and the last d_conv - 1 convolution inputs.
 
-        # y : (B, D)
-        # cache : (h, inputs)
-
+        Start with a None state and a zero-filled input history.
+        """
         h, inputs = cache
 
         xz = self.in_proj(x)  # (B, 2*ED)
@@ -374,11 +294,8 @@ class MambaBlock(nn.Module):
         # y : (B, ED)
         # h : (B, ED, N)
 
-        A = -torch.exp(
-            self.A_log.float()
-        )  # (ED, N) # todo : ne pas le faire tout le temps, puisque c'est indépendant de la timestep
+        A = -torch.exp(self.A_log.float())  # (ED, N)
         D = self.D.float()
-        # TODO remove .float()
 
         deltaBC = self.x_proj(x)  # (B, dt_rank+2*N)
 
@@ -409,5 +326,4 @@ class MambaBlock(nn.Module):
 
         y = y + D * x
 
-        # todo : pq h.squeeze(1) ??
         return y, h

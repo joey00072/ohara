@@ -1,92 +1,44 @@
-"""ohara: small, readable implementations of LLM papers, plus a training stack.
-
-The names below are the ones most scripts need. Everything else is one import
-away, e.g. ``from ohara.models.phi import Phi`` or
-``from ohara.modules.mlp import SwiGLU``.
-
-Attributes are resolved on first access so that ``import ohara`` costs about as
-much as ``import torch``; pulling in the dataset and trainer modules eagerly
-would also load ``datasets``, ``transformers`` and ``lightning``.
-"""
+"""PyTorch language models and training tools, imported on first use."""
 
 from __future__ import annotations
 
 import importlib
 from typing import TYPE_CHECKING
 
-# public name -> module that defines it
 _EXPORTS = {
-    # models
+    "Backend": "ohara.runtime",
+    "ChatEngine": "ohara.chat_engine",
     "Config": "ohara.models.llama",
+    "ConversationDataset": "ohara.sft",
+    "CosineScheduler": "ohara.lr_scheduler",
+    "DistributedConfig": "ohara.runtime",
+    "EngineConfig": "ohara.runtime",
     "Llama": "ohara.models.llama",
     "Qwen3": "ohara.models.qwen3",
     "Qwen3Config": "ohara.models.qwen3",
-    # data
-    "PreTokenizedDataset": "ohara.dataset",
-    "StreamingTextDataset": "ohara.dataset",
-    "TinyShakespeareDataset": "ohara.dataset",
-    # chat: conversation rendering, finetuning data, and serving
-    "ChatEngine": "ohara.chat_engine",
-    "ConversationDataset": "ohara.sft",
-    "SamplingConfig": "ohara.chat_engine",
-    "load_chat_tokenizer": "ohara.chat",
-    "render_conversation": "ohara.chat",
-    # training
-    "CosineScheduler": "ohara.lr_scheduler",
-    "Scheduler": "ohara.lr_scheduler",
-    "Trainer": "ohara.trainer",
-    # runtime / parallelism
-    "Backend": "ohara.runtime",
-    "DistributedConfig": "ohara.runtime",
-    "EngineConfig": "ohara.runtime",
     "OharaEngine": "ohara.runtime",
     "ParallelConfig": "ohara.runtime",
     "PipelinePlan": "ohara.runtime",
     "PipelineScheduleType": "ohara.runtime",
     "PipelineStageSpec": "ohara.runtime",
+    "PreTokenizedDataset": "ohara.dataset",
     "PrecisionConfig": "ohara.runtime",
     "PrecisionMode": "ohara.runtime",
     "ReduceType": "ohara.runtime",
+    "SamplingConfig": "ohara.chat_engine",
+    "Scheduler": "ohara.lr_scheduler",
     "StrategyType": "ohara.runtime",
+    "StreamingTextDataset": "ohara.dataset",
     "TensorParallelPlan": "ohara.runtime",
     "TensorParallelRule": "ohara.runtime",
     "TensorParallelStyle": "ohara.runtime",
+    "TinyShakespeareDataset": "ohara.dataset",
+    "Trainer": "ohara.trainer",
+    "load_chat_tokenizer": "ohara.chat",
+    "render_conversation": "ohara.chat",
 }
 
-__all__ = [
-    "Backend",
-    "ChatEngine",
-    "Config",
-    "ConversationDataset",
-    "CosineScheduler",
-    "DistributedConfig",
-    "EngineConfig",
-    "Llama",
-    "Qwen3",
-    "Qwen3Config",
-    "OharaEngine",
-    "ParallelConfig",
-    "PipelinePlan",
-    "PipelineScheduleType",
-    "PipelineStageSpec",
-    "PreTokenizedDataset",
-    "PrecisionConfig",
-    "PrecisionMode",
-    "ReduceType",
-    "SamplingConfig",
-    "Scheduler",
-    "StrategyType",
-    "StreamingTextDataset",
-    "TensorParallelPlan",
-    "TensorParallelRule",
-    "TensorParallelStyle",
-    "TinyShakespeareDataset",
-    "Trainer",
-    "load_chat_tokenizer",
-    "render_conversation",
-]
-
-assert sorted(__all__) == sorted(_EXPORTS), "__all__ and _EXPORTS must stay in sync"
+__all__ = list(_EXPORTS)
 
 
 def __getattr__(name: str):
