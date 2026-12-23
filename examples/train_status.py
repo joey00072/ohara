@@ -298,8 +298,12 @@ setInterval(tick, 4000);
 class Handler(BaseHTTPRequestHandler):
     server_version = "ohara-status"
     protocol_version = "HTTP/1.1"
+    page = PAGE.encode("utf-8")
     log_file: Path
     total_override: int | None
+
+    def status(self) -> dict[str, Any]:
+        return parse_log(self.log_file, total_override=self.total_override)
 
     def log_message(self, fmt: str, *args: Any) -> None:
         return
@@ -315,12 +319,20 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802 - http.server's required spelling
         path = self.path.split("?", 1)[0]
         if path in ("/", "/index.html"):
-            self._send(PAGE.encode("utf-8"), "text/html; charset=utf-8")
+            self._send(self.page, "text/html; charset=utf-8")
         elif path == "/api/status":
-            payload = parse_log(self.log_file, total_override=self.total_override)
-            self._send(json.dumps(payload).encode("utf-8"), "application/json")
+            self._send(json.dumps(self.status()).encode("utf-8"), "application/json")
         else:
             self._send(b'{"error":"not found"}', "application/json", status=404)
+
+    @classmethod
+    def serve(cls, host: str, port: int, banner: str, **options: Any) -> None:
+        with ThreadingHTTPServer((host, port), type("Bound", (cls,), options)) as server:
+            print(banner)
+            try:
+                server.serve_forever()
+            except KeyboardInterrupt:
+                print("\nshutting down")
 
 
 def newest_log(directory: Path) -> Path | None:
@@ -346,18 +358,10 @@ def main() -> None:
         raise SystemExit("no log files found in runs/; pass --log explicitly")
     print(f"reading {log}")
 
-    server = ThreadingHTTPServer(
-        (args.host, args.port),
-        type("Bound", (Handler,), {"log_file": log, "total_override": args.total_iters}),
+    Handler.serve(
+        args.host, args.port, f"training status on http://{args.host}:{args.port}",
+        log_file=log, total_override=args.total_iters,
     )
-    print(f"training status on http://{args.host}:{args.port}")
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        print("\nshutting down")
-    finally:
-        server.shutdown()
-        server.server_close()
 
 
 if __name__ == "__main__":

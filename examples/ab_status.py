@@ -10,12 +10,13 @@ is green; higher is red.
 from __future__ import annotations
 
 import argparse
-import json
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from train_status import parse_log  # noqa: E402  (same directory)
+if __package__:
+    from .train_status import Handler as StatusHandler, parse_log
+else:
+    from train_status import Handler as StatusHandler, parse_log
 
 
 def align(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
@@ -271,37 +272,17 @@ setInterval(tick, 5000);
 """
 
 
-class Handler(BaseHTTPRequestHandler):
+class Handler(StatusHandler):
     server_version = "ohara-ab"
-    protocol_version = "HTTP/1.1"
+    page = PAGE.encode("utf-8")
     path_a: Path
     path_b: Path
     label_a: str
     label_b: str
     total: int | None
 
-    def log_message(self, fmt: str, *args: Any) -> None:
-        return
-
-    def _send(self, body: bytes, content_type: str, status: int = 200) -> None:
-        self.send_response(status)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def do_GET(self) -> None:  # noqa: N802 - http.server's required spelling
-        route = self.path.split("?", 1)[0]
-        if route in ("/", "/index.html"):
-            self._send(PAGE.encode("utf-8"), "text/html; charset=utf-8")
-        elif route == "/api/status":
-            payload = build_payload(
-                self.path_a, self.path_b, self.label_a, self.label_b, self.total
-            )
-            self._send(json.dumps(payload).encode("utf-8"), "application/json")
-        else:
-            self._send(b'{"error":"not found"}', "application/json", status=404)
+    def status(self) -> dict[str, Any]:
+        return build_payload(self.path_a, self.path_b, self.label_a, self.label_b, self.total)
 
 
 def main() -> None:
@@ -315,30 +296,13 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8083)
     args = parser.parse_args()
 
-    server = ThreadingHTTPServer(
-        (args.host, args.port),
-        type(
-            "Bound",
-            (Handler,),
-            {
-                "path_a": Path(args.a),
-                "path_b": Path(args.b),
-                "label_a": args.label_a,
-                "label_b": args.label_b,
-                "total": args.total_iters,
-            },
-        ),
+    Handler.serve(
+        args.host, args.port,
+        f"A/B dashboard on http://{args.host}:{args.port}\n"
+        f"  A = {args.label_a}: {args.a}\n  B = {args.label_b}: {args.b}",
+        path_a=Path(args.a), path_b=Path(args.b),
+        label_a=args.label_a, label_b=args.label_b, total=args.total_iters,
     )
-    print(f"A/B dashboard on http://{args.host}:{args.port}")
-    print(f"  A = {args.label_a}: {args.a}")
-    print(f"  B = {args.label_b}: {args.b}")
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        print("\nshutting down")
-    finally:
-        server.shutdown()
-        server.server_close()
 
 
 if __name__ == "__main__":
