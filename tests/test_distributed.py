@@ -185,6 +185,7 @@ def _run_distributed_case(rank, mode, directory):
             torch.testing.assert_close(actual, expected, atol=2e-8, rtol=2e-7)
 
         metrics = trainer.evaluate(trainer.val_dataloader, 1)
+        assert metrics["tokens"] == 4  # All valid targets are on rank 1.
         gathered_loss = [None, None]
         dist.all_gather_object(gathered_loss, metrics["loss"])
         assert gathered_loss[0] == pytest.approx(gathered_loss[1])
@@ -254,6 +255,16 @@ def _run_distributed_case(rank, mode, directory):
     reference_optimizer = torch.optim.AdamW(reference.parameters(), lr=0.001, foreach=False)
     inputs = torch.tensor([[1, 2, 3]])
     labels = torch.tensor([[2, 3, 4]])
+    if mode == "tp":
+        loader = DataLoader(TensorDataset(inputs, labels), batch_size=1)
+        trainer = Trainer(
+            engine, model, optimizer, loader, loader, lambda _: 0.001,
+            micro_batch=1, max_iters=1, eval_iters=0, save_ckpt_iters=0,
+            token_bytes=torch.full((model_config.vocab_size,), 2),
+        )
+        metrics = trainer.evaluate(trainer.val_dataloader, 1)
+        assert metrics["tokens"] == 3
+        assert metrics["bytes"] == 6
     for _ in range(2):
         logits = model(inputs)
         if mode.startswith("tp"):

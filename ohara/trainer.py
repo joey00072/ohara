@@ -146,11 +146,6 @@ class Trainer:
     def _is_distributed() -> bool:
         return dist.is_available() and dist.is_initialized()
 
-    def _all_reduce_sum(self, tensor: torch.Tensor) -> torch.Tensor:
-        if self._is_distributed():
-            dist.all_reduce(tensor, op=dist.ReduceOp.SUM)
-        return tensor
-
     def _all_reduce_data_sum(self, tensor: torch.Tensor) -> torch.Tensor:
         if self._is_distributed() and self.world_size > 1:
             dist.all_reduce(
@@ -335,10 +330,6 @@ class Trainer:
                     loss_sum = token_losses.sum()
                     preds = flat_logits.argmax(dim=-1)
                     batch_vocab_size = flat_logits.size(-1)
-            # Every rank must participate in the wrapped forward before a
-            # rank-local empty mask can skip metric accumulation.
-            if valid_count.item() == 0:
-                continue
             correct = (preds.eq(flat_target) & valid).sum()
 
             if self.token_bytes is not None:
@@ -364,11 +355,12 @@ class Trainer:
             evaluation_iterator.close()
             gc.collect()
 
-        self._all_reduce_sum(total_loss)
-        self._all_reduce_sum(total_tokens)
-        self._all_reduce_sum(total_correct)
-        self._all_reduce_sum(total_bpb_nats)
-        self._all_reduce_sum(total_bytes)
+        # Tensor-parallel ranks score identical targets. Only data-parallel
+        # ranks contribute distinct examples to the validation totals.
+        totals = self._all_reduce_data_sum(torch.stack((
+            total_loss, total_tokens, total_correct, total_bpb_nats, total_bytes,
+        )))
+        total_loss, total_tokens, total_correct, total_bpb_nats, total_bytes = totals.unbind()
 
         tokens = float(total_tokens.item())
         if tokens <= 0:
