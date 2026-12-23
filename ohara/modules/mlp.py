@@ -1,10 +1,26 @@
+"""MLP and GLU variants from https://arxiv.org/abs/2002.05202."""
+
 from __future__ import annotations
 
 import torch.nn as nn
 import torch.nn.functional as F
 
-# Re-exported: several experiments import ACT2FN from this module.
-from ohara.modules.activations import ACT2FN  # noqa: F401
+from ohara.modules.activations import ACT2FN
+
+
+def _hidden_dim(dim: int, hidden_dim: int | None, multiple_of: int) -> int:
+    if hidden_dim is not None:
+        return hidden_dim
+    width = int(8 * dim / 3)
+    return multiple_of * ((width + multiple_of - 1) // multiple_of)
+
+
+def _reset_projections(module, inputs, init_std, factor):
+    in_std = init_std or module.dim**-0.5
+    out_std = (init_std or module.hidden_dim**-0.5) / factor
+    for layer in inputs:
+        nn.init.trunc_normal_(layer.weight, std=in_std, a=-3 * in_std, b=3 * in_std)
+    nn.init.trunc_normal_(module.down.weight, std=out_std, a=-3 * out_std, b=3 * out_std)
 
 
 class MLP(nn.Module):
@@ -19,15 +35,10 @@ class MLP(nn.Module):
     ):
         super().__init__()
         self.dim = dim
+        self.hidden_dim = _hidden_dim(dim, hidden_dim, multiple_of)
 
-        if hidden_dim is None:
-            hidden_dim = 4 * dim
-            hidden_dim = int(2 * hidden_dim / 3)
-            hidden_dim = multiple_of * ((hidden_dim + multiple_of - 1) // multiple_of)
-        self.hidden_dim = hidden_dim
-
-        self.up = nn.Linear(dim, hidden_dim, bias=bias)
-        self.down = nn.Linear(hidden_dim, dim, bias=bias)
+        self.up = nn.Linear(dim, self.hidden_dim, bias=bias)
+        self.down = nn.Linear(self.hidden_dim, dim, bias=bias)
         self.activation_fn = ACT2FN[activation_fn]
 
         self.dropout = nn.Dropout(dropout) if dropout else nn.Identity()
@@ -40,24 +51,7 @@ class MLP(nn.Module):
         return x
 
     def reset_parameters(self, init_std=None, factor=1.0):
-        in_init_std = init_std or (self.dim ** (-0.5))
-        out_init_std = init_std or (self.hidden_dim ** (-0.5))
-        out_init_std = out_init_std / factor
-
-        nn.init.trunc_normal_(
-            self.up.weight,
-            mean=0.0,
-            std=in_init_std,
-            a=-3 * in_init_std,
-            b=3 * in_init_std,
-        )
-        nn.init.trunc_normal_(
-            self.down.weight,
-            mean=0.0,
-            std=out_init_std,
-            a=-3 * out_init_std,
-            b=3 * out_init_std,
-        )
+        _reset_projections(self, (self.up,), init_std, factor)
 
 
 class GLU(nn.Module):
@@ -72,24 +66,13 @@ class GLU(nn.Module):
         *args,
         **kwargs,
     ):
-        """
-        GLU Variants Improve Transformer
-        https://arxiv.org/abs/2002.05202v1
-
-        order in which W1,W2,W3 are multiplied is as per llama (for compatiblity)
-        """
         super().__init__()
         self.dim = dim
+        self.hidden_dim = _hidden_dim(dim, hidden_dim, multiple_of)
 
-        if hidden_dim is None:
-            hidden_dim = 4 * dim
-            hidden_dim = int(2 * hidden_dim / 3)
-            hidden_dim = multiple_of * ((hidden_dim + multiple_of - 1) // multiple_of)
-        self.hidden_dim = hidden_dim
-
-        self.up = nn.Linear(dim, hidden_dim, bias=bias)
-        self.gate = nn.Linear(dim, hidden_dim, bias=bias)
-        self.down = nn.Linear(hidden_dim, dim, bias=bias)
+        self.up = nn.Linear(dim, self.hidden_dim, bias=bias)
+        self.gate = nn.Linear(dim, self.hidden_dim, bias=bias)
+        self.down = nn.Linear(self.hidden_dim, dim, bias=bias)
 
         self.activation = ACT2FN[activation_fn]
         self.dropout = nn.Dropout(dropout) if dropout else nn.Identity()
@@ -101,25 +84,7 @@ class GLU(nn.Module):
         return self.dropout(down)
 
     def reset_parameters(self, init_std=None, factor=1.0):
-        in_init_std = init_std or (self.dim ** (-0.5))
-        out_init_std = init_std or (self.hidden_dim ** (-0.5))
-        out_init_std = out_init_std / factor
-
-        for w in [self.up, self.gate]:
-            nn.init.trunc_normal_(
-                w.weight,
-                mean=0.0,
-                std=in_init_std,
-                a=-3 * in_init_std,
-                b=3 * in_init_std,
-            )
-        nn.init.trunc_normal_(
-            self.down.weight,
-            mean=0.0,
-            std=out_init_std,
-            a=-3 * out_init_std,
-            b=3 * out_init_std,
-        )
+        _reset_projections(self, (self.up, self.gate), init_std, factor)
 
 
 class SwiGLU(nn.Module):
@@ -131,49 +96,23 @@ class SwiGLU(nn.Module):
         dropout: float | None = None,
         bias: bool = False,
     ):
-        """
-        GLU Variants Improve Transformer
-        https://arxiv.org/abs/2002.05202v1
-        """
         super().__init__()
         self.dim = dim
-        if hidden_dim is None:
-            hidden_dim = 4 * dim
-            hidden_dim = int(2 * hidden_dim / 3)
-            hidden_dim = multiple_of * ((hidden_dim + multiple_of - 1) // multiple_of)
-        self.hidden_dim = hidden_dim
+        self.hidden_dim = _hidden_dim(dim, hidden_dim, multiple_of)
 
-        self.up = nn.Linear(dim, hidden_dim, bias=bias)
-        self.down = nn.Linear(hidden_dim, dim, bias=bias)
-        self.gate = nn.Linear(dim, hidden_dim, bias=bias)
+        self.up = nn.Linear(dim, self.hidden_dim, bias=bias)
+        self.down = nn.Linear(self.hidden_dim, dim, bias=bias)
+        self.gate = nn.Linear(dim, self.hidden_dim, bias=bias)
         self.dropout = nn.Dropout(dropout) if dropout else nn.Identity()
 
     def forward(self, x):
         return self.dropout(self.down(F.silu(self.gate(x)) * self.up(x)))
 
     def reset_parameters(self, init_std=None, factor=1.0):
-        in_init_std = init_std or (self.dim ** (-0.5))
-        out_init_std = init_std or (self.hidden_dim ** (-0.5))
-        out_init_std = out_init_std / factor
-
-        for w in [self.up, self.gate]:
-            nn.init.trunc_normal_(
-                w.weight,
-                mean=0.0,
-                std=in_init_std,
-                a=-3 * in_init_std,
-                b=3 * in_init_std,
-            )
-        nn.init.trunc_normal_(
-            self.down.weight,
-            mean=0.0,
-            std=out_init_std,
-            a=-3 * out_init_std,
-            b=3 * out_init_std,
-        )
+        _reset_projections(self, (self.up, self.gate), init_std, factor)
 
 
-class BiLinear(nn.Module):
+class _BilinearBase(nn.Module):
     def __init__(
         self,
         dim: int,
@@ -182,54 +121,22 @@ class BiLinear(nn.Module):
         dropout: float | None = None,
         bias: bool = False,
     ):
-        """
-        GLU Variants Improve Transformer
-        https://arxiv.org/abs/2002.05202v1
-        """
         super().__init__()
         self.dim = dim
-        if hidden_dim is None:
-            hidden_dim = 4 * dim
-            hidden_dim = int(2 * hidden_dim / 3)
-            hidden_dim = multiple_of * ((hidden_dim + multiple_of - 1) // multiple_of)
-        self.hidden_dim = hidden_dim
+        self.hidden_dim = _hidden_dim(dim, hidden_dim, multiple_of)
 
-        self.w1 = nn.Linear(dim, hidden_dim, bias=bias)
-        self.w2 = nn.Linear(hidden_dim, dim, bias=bias)
-        self.w3 = nn.Linear(dim, hidden_dim, bias=bias)
+        self.w1 = nn.Linear(dim, self.hidden_dim, bias=bias)
+        self.w2 = nn.Linear(self.hidden_dim, dim, bias=bias)
+        self.w3 = nn.Linear(dim, self.hidden_dim, bias=bias)
         self.dropout = nn.Dropout(dropout) if dropout else nn.Identity()
 
+
+class BiLinear(_BilinearBase):
     def forward(self, x):
         return self.dropout(self.w2(self.w1(x) * self.w3(x)))
 
 
-class ReGLU(nn.Module):
-    def __init__(
-        self,
-        dim: int,
-        hidden_dim: int | None = None,
-        multiple_of: int = 4,
-        dropout: float | None = None,
-        bias: bool = False,
-    ):
-        """
-        GLU Variants Improve Transformer
-        https://arxiv.org/abs/2002.05202v1
-        """
-        super().__init__()
-        self.dim = dim
-
-        if hidden_dim is None:
-            hidden_dim = 4 * dim
-            hidden_dim = int(2 * hidden_dim / 3)
-            hidden_dim = multiple_of * ((hidden_dim + multiple_of - 1) // multiple_of)
-        self.hidden_dim = hidden_dim
-
-        self.w1 = nn.Linear(dim, hidden_dim, bias=bias)
-        self.w2 = nn.Linear(hidden_dim, dim, bias=bias)
-        self.w3 = nn.Linear(dim, hidden_dim, bias=bias)
-        self.dropout = nn.Dropout(dropout) if dropout else nn.Identity()
-
+class ReGLU(_BilinearBase):
     def forward(self, x):
         return self.dropout(self.w2(F.relu(self.w1(x)) * self.w3(x)))
 
@@ -243,22 +150,13 @@ class GEGLU(nn.Module):
         dropout: float | None = None,
         bias: bool = False,
     ):
-        """
-        GLU Variants Improve Transformer
-        https://arxiv.org/abs/2002.05202v1
-        """
         super().__init__()
         self.dim = dim
+        self.hidden_dim = _hidden_dim(dim, hidden_dim, multiple_of)
 
-        if hidden_dim is None:
-            hidden_dim = 4 * dim
-            hidden_dim = int(2 * hidden_dim / 3)
-            hidden_dim = multiple_of * ((hidden_dim + multiple_of - 1) // multiple_of)
-        self.hidden_dim = hidden_dim
-
-        self.gate = nn.Linear(dim, hidden_dim, bias=bias)
-        self.up = nn.Linear(dim, hidden_dim, bias=bias)
-        self.down = nn.Linear(hidden_dim, dim, bias=bias)
+        self.gate = nn.Linear(dim, self.hidden_dim, bias=bias)
+        self.up = nn.Linear(dim, self.hidden_dim, bias=bias)
+        self.down = nn.Linear(self.hidden_dim, dim, bias=bias)
 
         self.dropout = nn.Dropout(dropout) if dropout else nn.Identity()
 
