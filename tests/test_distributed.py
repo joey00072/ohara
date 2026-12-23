@@ -198,7 +198,7 @@ def _run_distributed_case(rank, mode, directory):
         assert metrics["loss"] == pytest.approx(expected_eval, rel=1e-6)
         return
 
-    if mode == "tp_nonfinite":
+    if mode in ("tp_nonfinite", "tp_nonfinite_gradient"):
         model_config = Config(
             vocab_size=16, hidden_size=16, intermediate_size=32,
             max_sequence_length=8, num_attention_heads=4,
@@ -220,9 +220,16 @@ def _run_distributed_case(rank, mode, directory):
 
         def local_nonfinite_cross_entropy(*args, **kwargs):
             loss = real_cross_entropy(*args, **kwargs)
-            if rank == 0:
+            if rank == 0 and mode == "tp_nonfinite":
                 loss = loss + torch.full_like(loss, float("nan")).detach()
             return loss
+
+        if mode == "tp_nonfinite_gradient" and rank == 0:
+            # Corrupt only one local shard after backward, with a finite loss.
+            def corrupt_shard(parameter):
+                parameter.grad.to_local().fill_(float("inf"))
+
+            model.layers[0].attn.query.weight.register_post_accumulate_grad_hook(corrupt_shard)
 
         with patch(
             "ohara.trainer.F.cross_entropy",
@@ -338,6 +345,7 @@ def _worker(rank, rendezvous, mode, directory):
         "chunked_ddp",
         "moe_ddp",
         "tp_nonfinite",
+        "tp_nonfinite_gradient",
         "tp_prebuilt_optimizer",
         "tp_data",
         "ddp_data",

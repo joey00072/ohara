@@ -293,6 +293,17 @@ class TrainerTests(unittest.TestCase):
                 infrequent.optimizer.state[infrequent.model.scale][key],
             )
 
+    def test_nonfinite_backward_without_clipping_stops_before_optimizer(self):
+        with patch("torch.cuda.is_available", return_value=False):
+            trainer = self._build_trainer(max_iters=2, eval_iters=0)
+        trainer.print_every = 100
+        trainer.model.scale.register_hook(lambda grad: torch.full_like(grad, float("nan")))
+        with patch.object(trainer.engine, "optimizer_step") as step:
+            with self.assertRaisesRegex(RuntimeError, "Non-finite"):
+                trainer.train()
+        step.assert_not_called()
+        trainer.close()
+
     def test_nonfinite_unlogged_step_stops_before_optimizer(self):
         # The catchable exception is a CPU contract. CUDA's asynchronous assert
         # aborts its device context and must be exercised in a separate process.

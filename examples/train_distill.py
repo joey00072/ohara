@@ -39,6 +39,7 @@ from ohara.runtime import (
 from ohara.scaling import CosineWeightDecayScheduler, MuonMomentumScheduler, WarmupStableDecayScheduler
 from ohara.tokenbin import TokenBinDataset
 from ohara.tokenizer import get_token_bytes, get_tokenizer
+from ohara.trainer import checked_optimizer_step
 from ohara.tracking import BACKENDS as TRACKING_BACKENDS, create_logger
 
 
@@ -270,6 +271,7 @@ def run() -> None:
                 group["weight_decay"] = decay(step)
 
         hard_sum = distill_sum = 0.0
+        loss_is_finite = torch.ones((), device=engine.device, dtype=torch.int32)
         for micro in range(args.grad_accum_steps):
             batch = next(train_iter)
             batch = [engine.to_device(item) for item in batch]
@@ -287,13 +289,14 @@ def run() -> None:
                     soft = distillation_loss(logits, index, value, logsumexp, valid_mask=target != -1)
                     loss = loss + (1.0 - args.distill_alpha) * soft / tokens
                     distill_sum += float(soft.detach()) / float(tokens)
+                loss_is_finite.logical_and_(torch.isfinite(loss.detach()))
                 engine.backward(loss / args.grad_accum_steps)
 
-        if args.grad_clip_norm:
-            engine.clip_gradients(model, optimizer, max_norm=args.grad_clip_norm)
-        engine.optimizer_step(optimizer)
-        optimizer.zero_grad(set_to_none=True)
-        apply_qb_update(model)
+        checked_optimizer_step(
+            engine, model, optimizer,
+            iteration=step, loss_is_finite=loss_is_finite,
+            grad_clip_norm=args.grad_clip_norm, apply_router_balancing=apply_qb_update,
+        )
 
         engine.synchronize()
         elapsed = time.perf_counter() - step_start

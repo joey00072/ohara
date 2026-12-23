@@ -43,6 +43,60 @@ class RuntimeEngine(Protocol):
     def log_dict(self, payload: dict[str, Any], step: int | None = None) -> None: ...
 
 
+def checked_optimizer_step(
+    engine: RuntimeEngine,
+    model: nn.Module,
+    optimizer: optim.Optimizer,
+    *,
+    iteration: int,
+    loss_is_finite: torch.Tensor,
+    grad_clip_norm: float | None,
+    apply_router_balancing: Callable[[nn.Module], None] | None,
+) -> None:
+    """Validate the whole accumulated update, then advance weights and router state."""
+    uses_scaler = bool(getattr(engine, "grad_scaling_enabled", False))
+    grad_norm = None
+    if grad_clip_norm is not None and grad_clip_norm > 0:
+        grad_norm = engine.clip_gradients(model, optimizer, max_norm=float(grad_clip_norm))
+    elif not uses_scaler:
+        # Only the finite status needs to cross ranks. Check each local shard
+        # without gathering a full tensor or modifying unclipped gradients.
+        from torch.distributed.tensor import DTensor
+
+        gradients = []
+        for parameter in model.parameters():
+            grad = parameter.grad
+            if grad is None:
+                continue
+            if isinstance(grad, DTensor):
+                grad = grad.to_local()
+            local = grad.coalesce().values() if grad.is_sparse else grad
+            if local.numel():
+                gradients.append(local)
+        if gradients:
+            grad_norm = nn.utils.get_total_norm(gradients, norm_type=math.inf)
+
+    if not uses_scaler:
+        if grad_norm is not None:
+            loss_is_finite.logical_and_(torch.isfinite(grad_norm))
+        if dist.is_available() and dist.is_initialized():
+            dist.all_reduce(loss_is_finite, op=dist.ReduceOp.MIN)
+        Trainer._check_device_condition(
+            loss_is_finite,
+            f"Non-finite loss or gradient norm detected at iter={iteration}",
+        )
+
+    stepped = engine.optimizer_step(optimizer)
+    optimizer.zero_grad(set_to_none=True)
+    if stepped is False:
+        # A skipped GradScaler update must also discard its routing statistics.
+        for module in model.modules():
+            if callable(getattr(module, "reset_qb_stats", None)):
+                module.reset_qb_stats()
+    elif apply_router_balancing is not None:
+        apply_router_balancing(model)
+
+
 class Trainer:
     def __init__(
         self,
@@ -598,39 +652,12 @@ class Trainer:
                         accumulated_loss_sum += loss_sum.detach()
                     self.engine.backward(loss_sum * self.world_size / total_valid_tokens)
 
-            if self.grad_clip_norm is not None and self.grad_clip_norm > 0:
-                grad_norm = self.engine.clip_gradients(
-                    self.model,
-                    self.optimizer,
-                    max_norm=float(self.grad_clip_norm),
-                )
-                if not uses_scaler:
-                    loss_is_finite.logical_and_(torch.isfinite(grad_norm))
-
-            if not uses_scaler:
-                if self._is_distributed():
-                    # Finite status must reach every participating rank, while
-                    # loss normalization remains data-parallel only.
-                    dist.all_reduce(loss_is_finite, op=dist.ReduceOp.MIN)
-                self._check_device_condition(
-                    loss_is_finite,
-                    f"Non-finite loss or gradient norm detected at iter={idx}",
-                )
-
-            stepped = self.engine.optimizer_step(self.optimizer)
-            self.optimizer.zero_grad(set_to_none=True)
-            if stepped is False:
-                # Forward overflow can also poison routing statistics. Discard
-                # them with the skipped gradients rather than updating the bias
-                # or carrying them into the next valid optimizer step.
-                for module in self._raw_model().modules():
-                    if callable(getattr(module, "reset_qb_stats", None)):
-                        module.reset_qb_stats()
-            elif self.apply_router_balancing is not None:
-                # Quantile balancing solves for the router bias in closed form from
-                # statistics accumulated over this step's micro-batches, so it belongs
-                # here, once per optimizer step, not inside the accumulation loop.
-                self.apply_router_balancing(self.model)
+            checked_optimizer_step(
+                self.engine, self.model, self.optimizer,
+                iteration=idx, loss_is_finite=loss_is_finite,
+                grad_clip_norm=self.grad_clip_norm,
+                apply_router_balancing=self.apply_router_balancing,
+            )
 
             if not observe_step:
                 continue
