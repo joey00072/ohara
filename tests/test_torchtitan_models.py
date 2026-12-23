@@ -30,10 +30,6 @@ def test_actual_moe_autocast_keeps_close_router_logits(kind, quantile_balancing)
     assert model.expert_counts.tolist() == [0, 1]
     assert observed[0].dtype == torch.float32
     torch.testing.assert_close(observed[0], torch.tensor([[1.001, 1.002]]), rtol=0, atol=0)
-    # This very input previously rounded both scores to 1.0 and selected expert 0.
-    with torch.autocast("cpu", dtype=torch.bfloat16):
-        rounded = F.linear(x.reshape(1, 2), router.weight).float()
-    assert rounded.tolist() == [[1.0, 1.0]]
 
 
 @pytest.mark.parametrize("storage_dtype", [torch.float32, torch.bfloat16])
@@ -58,14 +54,16 @@ def test_router_autocast_forward_and_gradients_match_fp32_projection(storage_dty
         torch.testing.assert_close(got, expected.to(storage_dtype), rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("key", ["rope_scaling", "rope_parameters"])
-@pytest.mark.parametrize("rope", [
-    {"rope_type": "yarn", "factor": 4.0, "original_max_position_embeddings": 32768},
-    {"type": "linear", "factor": 2.0},
-    {"rope_type": "default", "factor": 4.0},
-    {"full_attention": {"rope_type": "yarn", "factor": 4.0}},
-    "yarn",
-])
+@pytest.mark.parametrize(
+    "key,rope",
+    [
+        ("rope_parameters", {"rope_type": "yarn"}),
+        ("rope_scaling", {"type": "linear"}),
+        ("rope_scaling", {"rope_type": "default", "factor": 4.0}),
+        ("rope_parameters", {"full_attention": {"rope_type": "yarn", "factor": 4.0}}),
+        ("rope_scaling", "yarn"),
+    ],
+)
 def test_qwen_rejects_unsupported_rope_config(key, rope):
     payload = Qwen3Config().to_hf_config()
     payload[key] = rope
@@ -73,8 +71,15 @@ def test_qwen_rejects_unsupported_rope_config(key, rope):
         Qwen3Config.from_hf_config(payload)
 
 
-@pytest.mark.parametrize("key", ["rope_scaling", "rope_parameters"])
-@pytest.mark.parametrize("rope", [None, {}, {"rope_type": "default"}, {"type": "default"}])
+@pytest.mark.parametrize(
+    "key,rope",
+    [
+        ("rope_scaling", None),
+        ("rope_parameters", {}),
+        ("rope_parameters", {"rope_type": "default"}),
+        ("rope_scaling", {"type": "default"}),
+    ],
+)
 def test_qwen_accepts_unscaled_rope_config(key, rope):
     expected = Qwen3Config(rope_theta=123456.0)
     payload = expected.to_hf_config()

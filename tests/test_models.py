@@ -58,32 +58,41 @@ def transformer_config(**overrides) -> TransformerConfig:
     return TransformerConfig(**{**defaults, **overrides})
 
 
-def qwen3_config(**overrides) -> Qwen3Config:
-    defaults = dict(
-        vocab_size=VOCAB,
-        max_sequence_length=16,
-        hidden_size=32,
-        intermediate_size=64,
-        num_hidden_layers=2,
-        num_attention_heads=4,
-        num_key_value_heads=2,
-        head_dim=8,
-    )
-    return Qwen3Config(**{**defaults, **overrides})
-
-
-def build_language_models() -> dict[str, torch.nn.Module]:
-    """One small instance of every token-in/logits-out model."""
-    return {
-        "gpt": GPT(GPTConfig(vocab_size=VOCAB, max_sequence_length=16, dropout=0.0)),
-        "gpt-swiglu": GPT(
-            GPTConfig(vocab_size=VOCAB, max_sequence_length=16, dropout=0.0, mlp="swiglu")
+@pytest.mark.parametrize(
+    "model_cls,config",
+    [
+        (GPT, GPTConfig(vocab_size=VOCAB, max_sequence_length=16, dropout=0.0)),
+        (GPT, GPTConfig(vocab_size=VOCAB, max_sequence_length=16, dropout=0.0, mlp="swiglu")),
+        (RoFormer, RoFormerConfig(vocab_size=VOCAB, seq_len=16, dropout=0.0)),
+        (RetNet, RetNetConfig(vocab_size=VOCAB, seq_len=16, dropout=0.0)),
+        (Transformer, transformer_config()),
+        (
+            Gemma,
+            GemmaConfig(
+                vocab_size=VOCAB,
+                max_sequence_length=16,
+                hidden_size=32,
+                num_attention_heads=4,
+                num_hidden_layers=2,
+            ),
         ),
-        "llama": Llama(small_llama_config()),
-        "roformer": RoFormer(RoFormerConfig(vocab_size=VOCAB, seq_len=16, dropout=0.0)),
-        "retnet": RetNet(RetNetConfig(vocab_size=VOCAB, seq_len=16, dropout=0.0)),
-        "transformer": Transformer(transformer_config()),
-        "phi": Phi(
+    ],
+    ids=["gpt", "gpt-swiglu", "roformer", "retnet", "transformer", "gemma"],
+)
+def test_language_model_forward_shape(model_cls, config) -> None:
+    model = model_cls(config).eval()
+    with torch.no_grad():
+        logits = model(token_ids())
+    assert logits.shape == (BATCH, SEQ_LEN, VOCAB)
+    assert torch.isfinite(logits).all()
+
+
+@pytest.mark.parametrize(
+    "model_cls,config",
+    [
+        (Llama, small_llama_config()),
+        (
+            Phi,
             PhiConfig(
                 vocab_size=VOCAB,
                 max_sequence_length=16,
@@ -91,28 +100,38 @@ def build_language_models() -> dict[str, torch.nn.Module]:
                 num_attention_heads=4,
                 num_hidden_layers=2,
                 multiple_of=2,
-            )
+            ),
         ),
-        "qwen3": Qwen3(qwen3_config()),
-        "gemma": Gemma(
-            GemmaConfig(
+        (
+            Qwen3,
+            Qwen3Config(
                 vocab_size=VOCAB,
                 max_sequence_length=16,
                 hidden_size=32,
-                num_attention_heads=4,
+                intermediate_size=64,
                 num_hidden_layers=2,
-            )
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                head_dim=8,
+            ),
         ),
-    }
-
-
-@pytest.mark.parametrize("name", sorted(build_language_models()))
-def test_language_model_forward_shape(name: str) -> None:
-    model = build_language_models()[name].eval()
+    ],
+    ids=["llama", "phi", "qwen3"],
+)
+def test_cached_decode_matches_full_forward(model_cls, config) -> None:
+    model = model_cls(config).eval()
+    ids = token_ids()
+    position = 4
     with torch.no_grad():
-        logits = model(token_ids())
-    assert logits.shape == (BATCH, SEQ_LEN, VOCAB)
-    assert torch.isfinite(logits).all()
+        full = model(ids)
+        cache = model.build_kv_cache(BATCH)
+        prefill = model(ids[:, :position], cache, 0)
+        step = model(ids[:, position : position + 1], cache, position)
+
+    assert full.shape == (BATCH, SEQ_LEN, VOCAB)
+    assert torch.isfinite(full).all()
+    torch.testing.assert_close(prefill, full[:, :position], rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(step[:, -1], full[:, position], rtol=1e-4, atol=1e-4)
 
 
 def test_mamba_forward_shape() -> None:
@@ -123,19 +142,13 @@ def test_mamba_forward_shape() -> None:
     assert torch.isfinite(out).all()
 
 
-def test_modeling_lm_wraps_transformer() -> None:
-    model = ModelingLM(transformer_config()).eval()
-    with torch.no_grad():
-        logits = model(token_ids())
-    assert logits.shape == (BATCH, SEQ_LEN, VOCAB)
-
-
 def test_modeling_lm_save_and_load_round_trip(tmp_path) -> None:
     """The HF hub mixin hands the config back as a dict; loading must still work."""
     model = ModelingLM(transformer_config()).eval()
     ids = token_ids()
     with torch.no_grad():
         before = model(ids)
+    assert before.shape == (BATCH, SEQ_LEN, VOCAB)
 
     model.save_pretrained(tmp_path)
     reloaded = ModelingLM.from_pretrained(tmp_path).eval()
@@ -169,25 +182,6 @@ def test_llama_safetensors_save_and_load_round_trip(tmp_path) -> None:
     assert (tmp_path / "model.safetensors").is_file()
     assert reloaded.config == model.config
     torch.testing.assert_close(before, after)
-
-
-@pytest.mark.parametrize(
-    ("model_name", "position"),
-    [("llama", 4), ("phi", 4), ("qwen3", 4)],
-)
-def test_cached_decode_matches_full_forward(model_name: str, position: int) -> None:
-    """Prefill + one cached step must reproduce the uncached forward pass."""
-    model = build_language_models()[model_name].eval()
-    ids = token_ids()[:1]
-
-    with torch.no_grad():
-        full = model(ids)
-        cache = model.build_kv_cache()
-        prefill = model(ids[:, :position], cache, 0)
-        step = model(ids[:, position : position + 1], cache, position)
-
-    torch.testing.assert_close(prefill[:, -1], full[:, position - 1], rtol=1e-4, atol=1e-4)
-    torch.testing.assert_close(step[:, -1], full[:, position], rtol=1e-4, atol=1e-4)
 
 
 def test_gpt_rejects_unknown_mlp() -> None:

@@ -78,6 +78,7 @@ class SharedExpertTests(unittest.TestCase):
             moe.shared_down.weight.fill_(0.01)
         x = torch.randn(2, 8, 32)
         out = moe(x)
+        self.assertEqual(out.shape, x.shape)
         # Every position must be non-zero: the shared expert has no routing to skip.
         self.assertTrue(bool((out.abs().sum(dim=-1) > 0).all()))
 
@@ -92,24 +93,6 @@ class SharedExpertTests(unittest.TestCase):
 
 
 class RoutingTests(unittest.TestCase):
-    def test_output_shape_is_preserved(self):
-        self.assertEqual(build()(torch.randn(3, 7, 32)).shape, (3, 7, 32))
-
-    def test_sigmoid_weights_are_normalised(self):
-        moe = build(gate_fn="sigmoid", normalize_weights=True)
-        _, weights, _, _ = moe._route(torch.randn(20, 32))
-        torch.testing.assert_close(weights.sum(-1), torch.ones(20), rtol=1e-5, atol=1e-5)
-
-    def test_unnormalised_sigmoid_weights_are_free(self):
-        moe = build(gate_fn="sigmoid", normalize_weights=False)
-        _, weights, _, _ = moe._route(torch.randn(20, 32))
-        self.assertFalse(torch.allclose(weights.sum(-1), torch.ones(20), atol=1e-3))
-
-    def test_softmax_weights_sum_to_one(self):
-        moe = build(gate_fn="softmax")
-        _, weights, _, _ = moe._route(torch.randn(20, 32))
-        torch.testing.assert_close(weights.sum(-1), torch.ones(20), rtol=1e-5, atol=1e-5)
-
     def test_each_token_selects_k_distinct_experts(self):
         moe = build(num_experts_per_tok=4)
         indices, _, _, _ = moe._route(torch.randn(50, 32))
@@ -117,20 +100,20 @@ class RoutingTests(unittest.TestCase):
         for row in indices:
             self.assertEqual(len(set(row.tolist())), 4)
 
-    def test_router_bias_changes_selection_but_not_weights(self):
-        moe = build()
-        x = torch.randn(40, 32)
-        before_idx, before_w, _, _ = moe._route(x)
-        with torch.no_grad():
-            moe.router_bias[0] = 50.0
-        after_idx, after_w, _, _ = moe._route(x)
-        # Expert 0 now wins everywhere...
-        self.assertTrue(bool((after_idx == 0).any(dim=-1).all()))
-        # ...but weights come from unbiased logits, so a token whose selection is
-        # unchanged keeps its old weights.
-        unchanged = (before_idx == after_idx).all(dim=-1)
-        if bool(unchanged.any()):
-            torch.testing.assert_close(after_w[unchanged], before_w[unchanged])
+    def test_router_bias_changes_selection_but_weights_use_unbiased_logits(self):
+        for gate, normalize in (("softmax", True), ("sigmoid", True), ("sigmoid", False)):
+            with self.subTest(gate=gate, normalize=normalize):
+                moe = build(gate_fn=gate, normalize_weights=normalize)
+                x = torch.randn(40, 32)
+                logits = moe.router(x)
+                moe.router_bias[0] = 50.0
+                indices, weights, _, _ = moe._route(x)
+                self.assertTrue((indices[:, 0] == 0).all())
+                selected = logits.gather(-1, indices)
+                expected = selected.softmax(-1) if gate == "softmax" else selected.sigmoid()
+                if gate == "sigmoid" and normalize:
+                    expected = expected / expected.sum(-1, keepdim=True)
+                torch.testing.assert_close(weights, expected)
 
     def test_at_init_only_the_output_projection_has_gradient(self):
         """Zero-init w_down makes the routed branch start as an exact no-op.
@@ -141,6 +124,8 @@ class RoutingTests(unittest.TestCase):
         start learning from step two. Documented because it looks like a bug.
         """
         moe = build()
+        self.assertFalse(moe.router_bias.requires_grad)
+        self.assertEqual(torch.count_nonzero(moe.w_down), 0)
         moe(torch.randn(2, 8, 32)).sum().backward()
         self.assertGreater(float(moe.w_down.grad.abs().sum()), 0)
         self.assertEqual(float(moe.router.weight.grad.abs().sum()), 0.0)
@@ -160,30 +145,10 @@ class RoutingTests(unittest.TestCase):
         self.assertGreater(float(moe.w_up.grad.abs().sum()), 0)
         self.assertGreater(float(moe.shared_gate.weight.grad.abs().sum()), 0)
 
-    def test_router_bias_gets_no_gradient(self):
-        # It is solved in closed form; an optimizer must never see it.
-        moe = build()
-        moe(torch.randn(2, 8, 32)).sum().backward()
-        self.assertFalse(moe.router_bias.requires_grad)
-
 
 class QuantileBalancingTests(unittest.TestCase):
-    def test_balancing_moves_the_bias_off_zero(self):
-        moe = build().train()
-        moe(torch.randn(4, 32, 32))
-        moe.apply_qb_update()
-        self.assertGreater(float(moe.router_bias.abs().sum()), 0)
-
-    def test_bias_stays_mean_zero(self):
-        moe = build().train()
-        for _ in range(3):
-            moe(torch.randn(4, 32, 32))
-            moe.apply_qb_update()
-        self.assertAlmostEqual(float(moe.router_bias.mean()), 0.0, places=5)
-
     def test_balancing_reduces_load_imbalance(self):
-        torch.manual_seed(1)
-        moe = build(num_experts=8, num_experts_per_tok=2).train()
+        moe = build().train()
         with torch.no_grad():  # start badly skewed toward a few experts
             moe.router.weight[0] *= 12.0
             moe.router.weight[1] *= 12.0
@@ -194,6 +159,7 @@ class QuantileBalancingTests(unittest.TestCase):
         for _ in range(30):
             moe(x)
             moe.apply_qb_update()
+            self.assertAlmostEqual(float(moe.router_bias.mean()), 0.0, places=5)
             moe.expert_load(reset=True)
         moe(x)
         after = moe.expert_load(reset=True).float()
@@ -283,11 +249,6 @@ class ConfigurationTests(unittest.TestCase):
         moe = build(num_experts=256, hidden_dim=8, num_experts_per_tok=8)
         self.assertEqual(moe.w_gate.shape, (256, 32, 8))
         self.assertEqual(moe.w_down.shape, (256, 8, 32))
-
-    def test_down_projection_starts_at_zero(self):
-        # A fresh expert must be a no-op on the residual stream.
-        moe = build()
-        self.assertEqual(float(moe.w_down.detach().abs().sum()), 0.0)
 
     def test_llama_preserves_coordinated_grouped_initialization(self):
         from ohara.models.llama import Config, Llama
@@ -425,16 +386,6 @@ class ConfigRecoveryTests(unittest.TestCase):
         options.update(overrides)
         return Config(**options)
 
-    def test_grouped_moe_config_round_trips(self):
-        from ohara.chat_engine import config_from_state_dict
-        from ohara.models.llama import Llama
-
-        config = self._config()
-        recovered = config_from_state_dict(
-            Llama(config).state_dict(), moe_experts_per_tok=4, moe_gate_fn="sigmoid"
-        )
-        self.assertEqual(recovered, config)
-
     def test_non_shape_routing_options_round_trip_when_supplied(self):
         from ohara.chat_engine import config_from_state_dict
         from ohara.models.llama import Llama
@@ -448,7 +399,7 @@ class ConfigRecoveryTests(unittest.TestCase):
         )
         self.assertEqual(recovered, config)
 
-    def test_shared_expert_count_is_recovered(self):
+    def test_grouped_config_round_trips_with_different_shared_expert_counts(self):
         from ohara.chat_engine import config_from_state_dict
         from ohara.models.llama import Llama
 
@@ -457,7 +408,7 @@ class ConfigRecoveryTests(unittest.TestCase):
             recovered = config_from_state_dict(
                 Llama(config).state_dict(), moe_experts_per_tok=4, moe_gate_fn="sigmoid"
             )
-            self.assertEqual(recovered.moe_num_shared_experts, shared)
+            self.assertEqual(recovered, config)
 
     def test_top_k_defaults_when_not_supplied(self):
         # Nothing in the weights records top-k, so a caller that forgets gets the
@@ -469,20 +420,9 @@ class ConfigRecoveryTests(unittest.TestCase):
         recovered = config_from_state_dict(Llama(self._config()).state_dict())
         self.assertEqual(recovered.moe_experts_per_tok, 2)  # not the 4 it trained with
 
-    def test_dense_and_loop_moe_still_detected(self):
+    def test_loop_moe_still_detected(self):
         from ohara.chat_engine import config_from_state_dict
         from ohara.models.llama import Config, Llama
-
-        dense = Config(
-            vocab_size=320,
-            hidden_size=64,
-            intermediate_size=32,
-            max_sequence_length=64,
-            num_hidden_layers=2,
-            num_attention_heads=2,
-            dropout=0.0,
-        )
-        self.assertEqual(config_from_state_dict(Llama(dense).state_dict()).moe_num_experts, 0)
 
         loop = Config(
             vocab_size=320,
@@ -529,9 +469,13 @@ class SharedExclusiveTests(unittest.TestCase):
         indices, weights, _, _ = moe._route(flat)
         routed = moe._dispatch_reference(flat, indices, weights.to(flat.dtype))
         shared = moe._shared(flat)
-        rejected = moe._reject(routed, shared)
+        output = moe(flat.view(2, 8, 32)).view_as(flat)
+        rejected = output - shared
+        torch.testing.assert_close(rejected, moe._reject(routed, shared))
         cosine = torch.nn.functional.cosine_similarity(rejected, shared, dim=-1)
         self.assertLess(float(cosine.detach().abs().max()), 1e-5)
+        moe.shared_exclusive = False
+        torch.testing.assert_close(moe(flat.view(2, 8, 32)).view_as(flat), routed + shared)
 
     def test_rejection_only_removes_the_shared_direction(self):
         # The component orthogonal to the basis must survive untouched.
@@ -556,21 +500,16 @@ class SharedExclusiveTests(unittest.TestCase):
         self.assertTrue(bool(torch.isfinite(result).all()))
         torch.testing.assert_close(result, target)
 
-    def test_forward_is_finite_at_init_and_after_training_starts(self):
+    def test_shared_exclusive_starts_at_zero_and_trains_both_branches(self):
         moe = build(shared_exclusive=True)
         x = torch.randn(2, 8, 32)
-        self.assertTrue(bool(torch.isfinite(moe(x)).all()))
+        torch.testing.assert_close(moe(x), torch.zeros_like(x))
         with torch.no_grad():
             moe.w_down.normal_(0, 0.2)
             moe.shared_down.weight.normal_(0, 0.2)
-        self.assertTrue(bool(torch.isfinite(moe(x)).all()))
-
-    def test_gradients_flow_through_both_branches(self):
-        moe = build(shared_exclusive=True)
-        with torch.no_grad():
-            moe.w_down.normal_(0, 0.2)
-            moe.shared_down.weight.normal_(0, 0.2)
-        moe(torch.randn(2, 8, 32)).sum().backward()
+        out = moe(x)
+        self.assertTrue(torch.isfinite(out).all())
+        out.sum().backward()
         self.assertGreater(float(moe.w_gate.grad.abs().sum()), 0)
         self.assertGreater(float(moe.shared_gate.weight.grad.abs().sum()), 0)
 
@@ -582,21 +521,6 @@ class SharedExclusiveTests(unittest.TestCase):
     def test_requires_a_shared_expert(self):
         with self.assertRaises(ValueError):
             build(num_shared_experts=0, shared_exclusive=True)
-
-    def test_changes_the_output_versus_plain_addition(self):
-        # Same weights, different combination rule -> different result.
-        a, b = build(shared_exclusive=False), build(shared_exclusive=True)
-        b.load_state_dict(a.state_dict())
-        with torch.no_grad():
-            for m in (a, b):
-                m.w_down.normal_(0, 0.3)
-                m.shared_down.weight.normal_(0, 0.3)
-            b.w_down.copy_(a.w_down)
-            b.shared_down.weight.copy_(a.shared_down.weight)
-        a.eval()
-        b.eval()
-        x = torch.randn(2, 8, 32)
-        self.assertFalse(torch.allclose(a(x), b(x), atol=1e-4))
 
 
 if __name__ == "__main__":

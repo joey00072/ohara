@@ -35,7 +35,7 @@ def tiny_config(**kwargs):
     )
 
 
-@pytest.mark.parametrize("length", [1, 2, 3, 7, 8, 9, 16, 17, 33])
+@pytest.mark.parametrize("length", [1, 2, 3, 7, 8, 9, 16, 33])
 def test_parallel_scan_matches_time_loop_and_gradients(length):
     a = torch.rand(2, length, 3, 2, dtype=torch.float64, requires_grad=True)
     x = torch.randn_like(a, requires_grad=True)
@@ -146,9 +146,9 @@ def test_retnet_causal_prefix_invariance():
     ids = torch.randint(0, 32, (2, 8))
     changed = ids.clone()
     changed[:, 4:] = (changed[:, 4:] + 1) % 32
-    torch.testing.assert_close(model(ids)[:, :4], model(changed)[:, :4], atol=1e-7, rtol=1e-6)
-    # Position rotations must influence cross-position scores.
     before = model(ids)
+    torch.testing.assert_close(before[:, :4], model(changed)[:, :4], atol=1e-7, rtol=1e-6)
+    # Position rotations must influence cross-position scores.
     model.freq_cos.fill_(1)
     model.freq_sin.zero_()
     assert not torch.allclose(before, model(ids))

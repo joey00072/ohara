@@ -87,7 +87,7 @@ def test_int8_quantize_roundtrip() -> None:
 # --- rotary embeddings ------------------------------------------------------
 
 
-def test_apply_rope_preserves_shape_and_norm() -> None:
+def test_apply_rope_preserves_shape_norm_and_position_zero() -> None:
     q = torch.randn(2, 6, 4, 8)
     k = torch.randn(2, 6, 4, 8)
     cis = precompute_freqs_cis(8, 16)
@@ -98,12 +98,7 @@ def test_apply_rope_preserves_shape_and_norm() -> None:
     assert rotated_k.shape == k.shape
     # A rotation preserves the length of each rotated pair, so the norm holds.
     torch.testing.assert_close(rotated_q.norm(dim=-1), q.norm(dim=-1), rtol=1e-5, atol=1e-5)
-
-
-def test_apply_rope_leaves_position_zero_untouched() -> None:
-    q = torch.randn(1, 4, 2, 8)
-    rotated, _ = apply_rope(q, q.clone(), precompute_freqs_cis(8, 8))
-    torch.testing.assert_close(rotated[:, 0], q[:, 0], rtol=1e-6, atol=1e-6)
+    torch.testing.assert_close(rotated_q[:, 0], q[:, 0], rtol=1e-6, atol=1e-6)
 
 
 def test_rope_module_passes_through_unrotated_tail() -> None:
@@ -164,15 +159,6 @@ def test_every_mlp_variant_preserves_shape(name: str) -> None:
         assert block(x).shape == x.shape
 
 
-def test_moe_routes_without_changing_shape() -> None:
-    moe = MoE(dim=16, hidden_dim=32, num_experts=4, num_experts_per_tok=2).eval()
-    x = torch.randn(2, 5, 16)
-    with torch.no_grad():
-        out = moe(x)
-    assert out.shape == x.shape
-    assert torch.isfinite(out).all()
-
-
 def test_moe_matches_a_naive_per_token_loop() -> None:
     """The sorted dispatch must agree with routing each token by hand."""
     moe = MoE(dim=16, hidden_dim=32, num_experts=4, num_experts_per_tok=2).eval()
@@ -191,7 +177,8 @@ def test_moe_matches_a_naive_per_token_loop() -> None:
                 expert = moe.experts[idx[token, slot]]
                 expected[token] += weights[token, slot] * expert(flat[token])
 
-    torch.testing.assert_close(out.reshape(-1, 16), expected, rtol=1e-4, atol=1e-5)
+    assert torch.isfinite(out).all()
+    torch.testing.assert_close(out, expected.view_as(x), rtol=1e-4, atol=1e-5)
 
 
 def test_moe_gradient_reaches_the_gate_and_every_chosen_expert() -> None:
@@ -342,11 +329,10 @@ def test_better_cycle_repeats_and_counts_epochs() -> None:
     assert cycle.idx == 2
 
 
-def test_better_cycle_close_drops_iterator() -> None:
+def test_better_cycle_restarts_after_close() -> None:
     cycle = BetterCycle([1, 2])
     next(cycle)
     cycle.close()
-    assert cycle._iterator is None
     assert next(cycle) == 1
 
 
