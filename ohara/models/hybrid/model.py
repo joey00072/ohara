@@ -31,7 +31,7 @@ from ohara.kernels.cross_entropy import linear_cross_entropy
 from ohara.kernels.rope import apply_rotary, norm_rotary
 from ohara.kernels.rope import frequencies as rotary_frequencies
 from ohara.models.qwen38.model import Experts, GatedResidual
-from ohara.models.qwen38.ngram import NGram, hash_multipliers, prime_sizes
+from ohara.models.qwen38.ngram import NGram, causal_depthwise, hash_multipliers, prime_sizes
 from ohara.models.qwen38.ops import RMSNorm
 
 from .config import Config
@@ -84,6 +84,39 @@ def selected_attention(q, k, v, state, exclusive=False):
     return exclude_own(y, v) if exclusive else y
 
 
+def relative_bias(rel, table, extent):
+    """(B, H, T, T) FP32 additive logits from (B, T, H, R) per-token mixing vectors and an (R, extent)
+    table of bias-vs-distance profiles; zero for negative distances and beyond ``extent``."""
+    logits = (rel.float() @ table.float()).transpose(1, 2)
+    positions = torch.arange(rel.size(1), device=rel.device)
+    distance = positions[:, None] - positions[None, :]
+    bias = logits.gather(-1, distance.clamp(0, extent - 1).expand(*logits.shape[:2], -1, -1))
+    return bias.masked_fill((distance < 0) | (distance >= extent), 0.0)
+
+
+def biased_attention(q, k, v, allowed, bias, exclusive=False):
+    """Dense attention with an additive (B, H, T, T) ``bias``; ``allowed`` is a (B or 1, T, T) mask."""
+    group = q.size(2) // k.size(2)
+    keys, values = (a.repeat_interleave(group, 2) if group > 1 else a for a in (k, v))
+    scores = torch.einsum("bthd,bshd->bhts", q, keys).float() * q.size(-1) ** -0.5 + bias
+    probabilities = scores.masked_fill(~allowed[:, None], -torch.inf).softmax(-1).to(v.dtype)
+    y = torch.einsum("bhts,bshd->bthd", probabilities, values)
+    return exclude_own(y, v) if exclusive else y
+
+
+def allowed_keys(kind, state, length, device):
+    """The (B or 1, T, T) mask each attention kind applies: window (S), causal (F/G), or the forced
+    window plus ``state.selection`` (P), restricted to documents under ``Config.document_mask``."""
+    if kind == "S" or (kind == "P" and state.selection.size(-1) == 0):
+        allowed = kernels.window_mask(length, state.window, device)[None]
+    elif kind == "P":
+        allowed = kernels.indices_mask(state.selection, state.window)
+    else:
+        allowed = kernels.window_mask(length, length, device)[None]
+    starts = getattr(state, "starts", None)
+    return allowed if starts is None else allowed & kernels.document_mask(starts)
+
+
 @torch.no_grad()
 def select_tokens(q, k, positions, window, topk, chunk):
     """Dense (B, T, T) mask of the forced window plus the top-k earlier tokens by head-mean
@@ -131,6 +164,26 @@ def document_depthwise(conv, x, positions):
                         content[:, k * dilation:k * dilation + length].float() * weight[:, k], 0.)
             for k in range(size))
     return sum(taps).to(x.dtype)
+
+
+class ShortConv(nn.Module):
+    """Causal depthwise convolution with a residual, ``x + conv(x)``, over (batch, time, ...) inputs:
+    Canon layers (Allen-Zhu, Physics of LMs 4.1) and Inkling's short convolutions (``Config.short_conv``).
+    The taps stay inside each packed document under ``Config.document_mask``."""
+
+    def __init__(self, channels, size):
+        super().__init__()
+        self.conv = nn.Conv1d(channels, channels, size, groups=channels, bias=False)
+
+    def forward(self, x, state):
+        flat = x.flatten(2)
+        positions = getattr(state, "document_positions", None)
+        mixed = causal_depthwise(self.conv, flat) if positions is None else document_depthwise(self.conv, flat, positions)
+        return x + mixed.view_as(x)
+
+
+def short_conv(cfg, where, channels):
+    return ShortConv(channels, cfg.short_conv_size) if where in cfg.short_convs else None
 
 
 class NGramBlock(NGram):
@@ -252,7 +305,10 @@ class Attention(nn.Module):
         self.cfg, self.kind, self.selects, self.source = cfg, kind, selects, source
         self.exclusive = exclusive
         width = cfg.num_heads * cfg.head_dim
-        if cfg.optimizer_layout == "qwen":
+        self.gate = None
+        if not cfg.attn_output_gate:
+            self.q = nn.Linear(cfg.hidden_size, width, bias=False)
+        elif cfg.optimizer_layout == "qwen":
             self.q = nn.Linear(cfg.hidden_size, width, bias=False)
             self.gate = nn.Linear(cfg.hidden_size, width, bias=False)
         else:
@@ -262,15 +318,52 @@ class Attention(nn.Module):
             kv_heads = cfg.swa_kv_heads if kind == "S" else cfg.global_kv_heads
             self.kv = nn.Linear(cfg.hidden_size, 2 * kv_heads * cfg.head_dim, bias=False)
             self.k_norm = RMSNorm(cfg.head_dim, cfg.rms_eps)
+            self.k_conv = short_conv(cfg, "kv", kv_heads * cfg.head_dim)
+            self.v_conv = short_conv(cfg, "kv", kv_heads * cfg.head_dim)
         self.local = kind in "GP" and cfg.decoder_local == "gated"
         if self.local:
             self.local_kv = nn.Linear(cfg.hidden_size, 2 * cfg.swa_kv_heads * cfg.head_dim, bias=False)
             self.local_k_norm = RMSNorm(cfg.head_dim, cfg.rms_eps)
             self.local_gate = nn.Linear(cfg.hidden_size, width, bias=False)
         self.output = nn.Linear(width, cfg.hidden_size, bias=False)
+        self.rel = None
+        if cfg.rel_bias and kind in cfg.rel_layers:
+            if self.local:
+                raise NotImplementedError("rel_bias does not cover the gated own-KV SWA branch")
+            self.rel_extent = min(cfg.window, cfg.rel_extent) if kind == "S" else cfg.rel_extent
+            self.rel = nn.Linear(cfg.hidden_size, cfg.num_heads * cfg.rel_dim, bias=False)
+            self.rel_scale = nn.Parameter(torch.ones(cfg.num_heads, cfg.rel_dim))
+            self.rel_table = nn.Parameter(torch.empty(cfg.rel_dim, self.rel_extent))
 
-    def _kv(self, projection, norm, x, state=None):
+    def _mixing(self, x):
+        """Per-query, per-head mixing vectors (B, T, H, R): learned scale, L2-clipped at ``rel_clip``."""
+        cfg = self.cfg
+        rel = self.rel(x).unflatten(-1, (cfg.num_heads, cfg.rel_dim)).float() * self.rel_scale.float()
+        return rel * (cfg.rel_clip / (torch.linalg.vector_norm(rel, dim=-1, keepdim=True) + 1e-6)).clamp(max=1.0)
+
+    def _relative(self, x, state):
+        """Inkling's relative logits for this layer's queries, (B, H, T, T)."""
+        return relative_bias(self._mixing(x), self.rel_table, self.rel_extent)
+
+    def _attend(self, kind_attention, q, k, v, x, state):
+        """``kind_attention`` (the kernel path), or the biased path under ``Config.rel_bias``: fused on
+        FlexAttention for S/F/G layers on CUDA, else the dense reference (P layers, document masks, XSA)."""
+        if self.rel is None:
+            return kind_attention(q, k, v, state, self.exclusive)
+        fused = (q.is_cuda and state.backend != "torch" and self.kind in "SFG" and not self.exclusive
+                 and getattr(state, "starts", None) is None)
+        if fused:
+            # (B, T, H, E) FP32 logits by distance; the kernel adds row i's entry i - j to score (i, j)
+            # (Triton window kernels on the band, FA4 beyond it: kernels.relative_attention).
+            logits = (self._mixing(x) @ self.rel_table.float()).to(getattr(torch, self.cfg.rel_logits_dtype))
+            return kernels.relative_attention(q, k, v, logits, window=state.window if self.kind == "S" else 0)
+        allowed = allowed_keys(self.kind, state, q.size(1), q.device)
+        return biased_attention(q, k, v, allowed, self._relative(x, state), self.exclusive)
+
+    def _kv(self, projection, norm, x, state=None, conv_state=None):
         k, v = projection(x).chunk(2, -1)
+        if conv_state is not None and self.k_conv is not None:
+            k, v = self.k_conv(k, conv_state), self.v_conv(v, conv_state)
         k, v = (a.unflatten(-1, (-1, self.cfg.head_dim)) for a in (k, v))
         if state is not None:
             return norm_rope(k, norm.weight, state, self.cfg.rotary_dim, norm.eps), v
@@ -278,7 +371,9 @@ class Attention(nn.Module):
 
     def forward(self, x, state):
         cfg = self.cfg
-        if cfg.optimizer_layout == "qwen":
+        if not cfg.attn_output_gate:
+            q, gate = self.q(x).unflatten(-1, (cfg.num_heads, cfg.head_dim)), None
+        elif cfg.optimizer_layout == "qwen":
             q, gate = (p(x).unflatten(-1, (cfg.num_heads, cfg.head_dim)) for p in (self.q, self.gate))
         else:
             q, gate = self.q_gate(x).unflatten(-1, (cfg.num_heads, 2 * cfg.head_dim)).chunk(2, -1)
@@ -290,11 +385,11 @@ class Attention(nn.Module):
             q = self.q_norm(q)
             rotate = state.rope if self.kind == "S" else state.rope_long  # ABF on F/G/P only
         if self.kind == "S":
-            k, v = self._kv(self.kv, self.k_norm, x, state if fuse_rope else None)
-            y = window_attention(rotate(q), rotate(k), v, state, self.exclusive)
+            k, v = self._kv(self.kv, self.k_norm, x, state if fuse_rope else None, state)
+            y = self._attend(window_attention, rotate(q), rotate(k), v, x, state)
         elif self.kind == "P":
             k, v = state.kv  # Already rotated by the F/G layer when global_rope is set.
-            y = selected_attention(rotate(q) if cfg.global_rope else q, k, v, state, self.exclusive)
+            y = self._attend(selected_attention, rotate(q) if cfg.global_rope else q, k, v, x, state)
         else:
             if self.kind == "F":
                 state.sources.append(x)
@@ -305,22 +400,110 @@ class Attention(nn.Module):
                 source = state.encoder_output
             else:
                 source = x
-            k, v = self._kv(self.kv, self.k_norm, source)
+            k, v = self._kv(self.kv, self.k_norm, source, conv_state=state)
             if cfg.global_rope:
                 q, k = rotate(q), rotate(k)
             state.kv = (k, v)
-            if self.selects:
+            if self.selects and self.rel is None:
                 y, lse = causal_attention(q, k, v, state, self.exclusive, return_lse=True)
                 state.selection = kernels.select_topk(q.detach(), k.detach(), cfg.window, cfg.topk, lse=lse,
                                                       starts=getattr(state, "starts", None))
             else:
-                y = causal_attention(q, k, v, state, self.exclusive)
-        y = y * gate.sigmoid()
+                y = self._attend(causal_attention, q, k, v, x, state)
+                if self.selects:  # rel_bias: selection by content only, its own LSE pass
+                    state.selection = kernels.select_topk(q.detach(), k.detach(), cfg.window, cfg.topk,
+                                                          starts=getattr(state, "starts", None))
+        if gate is not None:
+            y = y * gate.sigmoid()
         if self.local:
             k, v = self._kv(self.local_kv, self.local_k_norm, x)
             local_q = q if cfg.global_rope and self.kind == "G" else rotate(q)
             local = window_attention(local_q, rotate(k), v, state, self.exclusive)
             y = y + local * self.local_gate(x).unflatten(-1, (cfg.num_heads, cfg.head_dim)).sigmoid()
+        return self.output(y.flatten(-2))
+
+
+def kda_reference(q, k, v, g, beta):
+    """Naive KDA recurrence (fla ``naive_recurrent_kda`` with in-kernel q/k L2 norm): per head a
+    (K, V) state decays by ``exp(g)`` per key channel, then takes the delta-rule write ``beta``."""
+    q, k = (F.normalize(a.float(), dim=-1) for a in (q, k))
+    v, g, beta = v.float(), g.float(), beta.float()
+    q = q * q.size(-1) ** -0.5
+    state = q.new_zeros(q.size(0), q.size(2), q.size(3), v.size(3))
+    out = torch.empty_like(v)
+    for t in range(q.size(1)):
+        state = state * g[:, t, ..., None].exp()
+        error = v[:, t] - (k[:, t, ..., None] * state).sum(-2)
+        state = state + torch.einsum("bhk,bhv->bhkv", beta[:, t, :, None] * k[:, t], error)
+        out[:, t] = torch.einsum("bhk,bhkv->bhv", q[:, t], state)
+    return out
+
+
+@torch.compiler.disable
+def _chunk_kda(q, k, v, raw_decay, raw_beta, A_log, dt_bias):
+    """fla's chunk KDA (its own Triton autograd function, kept out of torch.compile graphs) with the
+    gate, beta sigmoid and q/k L2 norm computed in the kernel. ``disable_recompute``: the forward keeps
+    its intermediates for the backward instead of recomputing them (same math, more memory)."""
+    from fla.ops.kda import chunk_kda
+
+    y, _ = chunk_kda(q=q, k=k, v=v, g=raw_decay, beta=raw_beta, A_log=A_log, dt_bias=dt_bias,
+                     use_qk_l2norm_in_kernel=True, use_gate_in_kernel=True, use_beta_sigmoid_in_kernel=True,
+                     disable_recompute=True)
+    return y
+
+
+class KimiDelta(nn.Module):
+    """K layers: Kimi Delta Attention (Kimi Linear, arXiv 2510.26692), as fla's ``KimiDeltaAttention``:
+    q/k/v projections each through a causal depthwise conv + SiLU, a low-rank per-channel decay
+    ``-exp(A_log) * softplus(f + dt_bias)``, a sigmoid ``beta``, the L2-normed gated delta rule
+    (``fla.ops.kda.chunk_kda`` on CUDA, ``kda_reference`` otherwise), and a low-rank sigmoid output gate
+    on a per-head RMSNorm. No positions, no KV cache: a (K, V) state per head."""
+
+    def __init__(self, cfg):
+        super().__init__()
+        self.cfg = cfg
+        # The Attention attributes the rest of the model reads (selection, gated branch, relative bias).
+        self.kind, self.selects, self.local, self.rel = "K", False, False, None
+        heads, dim = cfg.num_heads, cfg.head_dim
+        width = heads * dim
+        self.q, self.k, self.v = (nn.Linear(cfg.hidden_size, width, bias=False) for _ in range(3))
+        self.q_conv, self.k_conv, self.v_conv = (nn.Conv1d(width, width, cfg.conv_size, groups=width, bias=False)
+                                                 for _ in range(3))
+        self.decay = nn.Sequential(nn.Linear(cfg.hidden_size, dim, bias=False), nn.Linear(dim, width, bias=False))
+        self.beta = nn.Linear(cfg.hidden_size, heads, bias=False)
+        self.A_log = nn.Parameter(torch.empty(heads))
+        self.dt_bias = nn.Parameter(torch.empty(width))
+        self.gate = nn.Sequential(nn.Linear(cfg.hidden_size, dim, bias=False), nn.Linear(dim, width, bias=True))
+        self.norm = RMSNorm(dim, cfg.rms_eps)
+        self.output = nn.Linear(width, cfg.hidden_size, bias=False)
+
+    @torch.no_grad()
+    def reset_parameters(self):
+        """fla's init: torch's default depthwise-conv init (uniform +-1/sqrt(taps)), A in [1, 16],
+        dt_bias = softplus^-1(dt) with dt log-uniform in [1e-3, 0.1]."""
+        for conv in (self.q_conv, self.k_conv, self.v_conv):
+            bound = conv.kernel_size[0] ** -0.5
+            conv.weight.uniform_(-bound, bound)
+        self.A_log.copy_(torch.empty_like(self.A_log).uniform_(1, 16).log())
+        dt = torch.exp(torch.rand_like(self.dt_bias) * (math.log(0.1) - math.log(0.001)) + math.log(0.001))
+        dt = dt.clamp(min=1e-4)
+        self.dt_bias.copy_(dt + torch.log(-torch.expm1(-dt)))
+
+    def forward(self, x, state):
+        cfg = self.cfg
+        if getattr(state, "starts", None) is not None:
+            raise NotImplementedError("K layers do not support document_mask yet (needs cu_seqlens)")
+        shape = (-1, cfg.num_heads, cfg.head_dim)
+        q, k, v = (F.silu(causal_depthwise(conv, proj(x))).unflatten(-1, shape[1:])
+                   for proj, conv in ((self.q, self.q_conv), (self.k, self.k_conv), (self.v, self.v_conv)))
+        raw_decay, raw_beta = self.decay(x).unflatten(-1, shape[1:]), self.beta(x)
+        if x.is_cuda and cfg.backend != "torch":
+            # Gate -exp(A_log) * softplus(f + dt_bias) and sigmoid(beta) fused into fla's kernel.
+            y = _chunk_kda(q, k, v, raw_decay, raw_beta, self.A_log, self.dt_bias)
+        else:
+            g = -self.A_log.float().exp()[:, None] * F.softplus(raw_decay.float() + self.dt_bias.float().view(shape[1:]))
+            y = kda_reference(q, k, v, g, raw_beta.float().sigmoid())
+        y = self.norm(y.to(x.dtype)) * self.gate(x).unflatten(-1, shape[1:]).sigmoid()
         return self.output(y.flatten(-2))
 
 
@@ -477,10 +660,17 @@ class Layer(nn.Module):
     def __init__(self, cfg, kind, selects=False, source=None, exclusive=False):
         super().__init__()
         self.kind = kind
-        self.attention = Attention(cfg, kind, selects, source, exclusive)
+        self.attention = KimiDelta(cfg) if kind == "K" else Attention(cfg, kind, selects, source, exclusive)
         self.attention_mixer = make_mixer(cfg)
         self.experts = Experts(cfg)
         self.expert_mixer = make_mixer(cfg)
+        # Config.short_conv: "canon" on the sublayer inputs, "post" on their outputs.
+        self.attention_canon, self.expert_canon = (short_conv(cfg, "canon", cfg.hidden_size) for _ in range(2))
+        self.attention_post, self.expert_post = (short_conv(cfg, "post", cfg.hidden_size) for _ in range(2))
+
+    @staticmethod
+    def _conv(conv, x, state):
+        return x if conv is None else conv(x, state)
 
     def forward(self, residual, state, pending=None, defer=False):
         """``pending`` is the previous layer's (output, mixing) expert write, applied here fused
@@ -489,8 +679,11 @@ class Layer(nn.Module):
             x, mixing = self.attention_mixer.read(residual)
         else:
             residual, x, mixing = self.attention_mixer.write_read(residual, *pending)
-        residual, x, mixing = self.expert_mixer.write_read(residual, self.attention(x, state), mixing)
-        output, auxiliary = self.experts(x)
+        attended = self._conv(self.attention_post, self.attention(self._conv(self.attention_canon, x, state), state),
+                              state)
+        residual, x, mixing = self.expert_mixer.write_read(residual, attended, mixing)
+        output, auxiliary = self.experts(self._conv(self.expert_canon, x, state))
+        output = self._conv(self.expert_post, output, state)
         if defer:
             return residual, auxiliary, (output, mixing)
         return self.expert_mixer.write(residual, output, mixing), auxiliary
@@ -522,6 +715,8 @@ class Output:
     logits: torch.Tensor | None
     loss: torch.Tensor | None
     auxiliary_loss: torch.Tensor
+    # Policy-loss forwards (``policy=``): detached FP32 log-probs of the targets, (batch, seq); 0 where ignored.
+    token_logprobs: torch.Tensor | None = None
 
 
 class HybridCED(nn.Module):
@@ -541,7 +736,11 @@ class HybridCED(nn.Module):
                 # Spread G layers evenly over the encoder's F layers, in order.
                 source = min(g_seen * max(encoder_fa, 1) // decoder_g, max(encoder_fa - 1, 0))
                 g_seen += 1
-            layers.append(Layer(cfg, kind, selects, source, cfg.exclusive(i)))
+            layer = Layer(cfg, kind, selects, source, cfg.exclusive(i))
+            if cfg.short_conv_scope == "encoder" and i >= encoder:
+                # No convolution over decoder hidden states: decoder-skipping prefill stays exact.
+                layer.attention_canon = layer.expert_canon = layer.attention_post = layer.expert_post = None
+            layers.append(layer)
         self.embedding = nn.Embedding(cfg.vocab_size, cfg.hidden_size)
         self.ngrams = nn.ModuleList(NGramBlock(dataclasses.replace(cfg, ngram_seed=cfg.ngram_seed + i))
                                     for i in range(len(cfg.ngram_layers)))
@@ -576,6 +775,9 @@ class HybridCED(nn.Module):
                 nn.init.zeros_(module.weight)
             elif isinstance(module, HyperMixer):
                 module.reset_parameters()
+            elif isinstance(module, Attention) and module.rel is not None:
+                nn.init.normal_(module.rel_table, std=std)
+                nn.init.ones_(module.rel_scale)
             elif isinstance(module, Readout) and module.kind not in ("gated", "plain"):
                 nn.init.zeros_(module.base)
             elif isinstance(module, Experts):
@@ -590,6 +792,36 @@ class HybridCED(nn.Module):
                 module.sizes.copy_(sizes)
                 module.offsets.copy_(sizes.cumsum(0) - sizes)
                 module.multipliers.copy_(hash_multipliers(cfg.vocab_size, cfg.ngram_seed))
+        # After the generic pass, which would overwrite their convolutions with the Conv1d rule.
+        for module in self.modules():
+            if isinstance(module, KimiDelta):
+                module.reset_parameters()
+
+    def decoder_skip_blockers(self):
+        """Why prefill could not skip the decoder, or ``[]`` if it can.
+
+        Skipping means: run the encoder over the whole prompt, then the decoder only on the last
+        token(s). That is exact when no decoder computation reads a decoder state of an earlier token:
+        G/P keys and values must come from encoder states (``bridge`` fa or last), and nothing in the
+        decoder may mix over time (own-KV S/F/K layers, a gated own-KV SWA branch, decoder n-gram
+        modules, ``canon``/``post`` convolutions on decoder hidden states).
+        """
+        cfg, encoder, blockers = self.config, self.config.encoder_layers, []
+        if cfg.bridge == "none" and "G" in cfg.layout[encoder:]:
+            blockers.append("bridge=none: G layers project KV from decoder states")
+        if cfg.decoder_local == "gated":
+            blockers.append("decoder_local=gated: own-KV SWA branch over decoder states")
+        for i in range(encoder, cfg.num_layers):
+            layer = self.layers[i]
+            if layer.kind in "SFK":
+                blockers.append(f"layer {i} ({layer.kind}) mixes decoder states over time")
+            if any(conv is not None for conv in (layer.attention_canon, layer.expert_canon,
+                                                 layer.attention_post, layer.expert_post)):
+                blockers.append(f"layer {i}: canon/post convolution over decoder states")
+        for at in cfg.ngram_layers:
+            if at - 1 >= encoder:
+                blockers.append(f"n-gram module before layer {at - 1}: causal conv over decoder residuals")
+        return blockers
 
     def blocks(self):
         """Repeated blocks: the units to wrap (FSDP), checkpoint or compile one at a time."""
@@ -611,8 +843,8 @@ class HybridCED(nn.Module):
             # Qwen3.8 §3.1: AdamW for routers, gates and low-rank projections (Muon
             # destabilizes the router); Muon orthogonalizes q/k/v one head at a time.
             attention = [m for m in self.modules() if isinstance(m, Attention)]
-            adam = [m.router for m in experts] + [m.shared_output_gate for m in experts]
-            adam += [m.gate for m in attention] + [m.local_gate for m in attention if m.local]
+            adam = [m.router for m in experts] + [m.shared_output_gate for m in experts if m.shared_output_gate is not None]
+            adam += [m.gate for m in attention if m.gate is not None] + [m.local_gate for m in attention if m.local]
             adam += [m.fn for m in self.modules() if isinstance(m, Readout) and m.kind not in ("gated", "plain")]
             adam += [p for m in self.modules() if isinstance(m, GatedNorm) for p in (m.down, m.up)]
             heads = [m.q for m in attention] + [m.kv for m in attention if m.kind != "P"]
@@ -659,25 +891,50 @@ class HybridCED(nn.Module):
             "active_effective": active + lm_head,
         }
 
+    def flop_counts(self, sequence_length):
+        """Per-token FLOPs by part (``estimate_flops`` is ``train``). Attention counts every causal key
+        of a full layer (no 1/2 for the causal triangle: the nanochat / PaLM MFU convention), a P layer
+        ``topk + window`` keys, an S layer ``window``, a K layer ~64 intra-chunk keys plus its state.
+
+        - ``matmul_backbone``: active matmul weights of the layers, n-gram projections and readouts
+          (routed experts at top_k / num_experts); no embeddings, LM head or MTP.
+        - ``attention_forward``: QK^T and PV of the backbone, ``4 * heads * head_dim * keys``.
+        - ``selection_forward``: the oracle top-k rescoring of every causal key (forward only).
+        - ``forward_nonembed``: ``2 * matmul_backbone + attention_forward + selection_forward``.
+        - ``lm_head``, ``mtp_train``: LM head weights; MTP's forward+backward (0 without MTP).
+        - ``train``: forward + backward, LM head and MTP included (the trainer's MFU numerator).
+        """
+        cfg, length = self.config, sequence_length
+        backbone = self._matmul_parameters(self._backbone(), active=True)
+        head = self.lm_head.weight.numel()
+        window = min(cfg.window, length)
+        # K: ~64-token intra-chunk attention plus the (K, V) state update/read, ~1.5 head_dim keys' worth.
+        keys = {"S": window, "F": length, "G": length, "P": min(cfg.topk + cfg.window, length),
+                "K": min(64, length) + 3 * cfg.head_dim // 2}
+        per_key = 4 * cfg.num_heads * cfg.head_dim  # forward QK^T + PV per key
+        attention = sum(per_key * keys[kind] for kind in cfg.layout)
+        if cfg.decoder_local == "gated":
+            attention += per_key * window * sum(kind in "GP" for kind in cfg.layout)
+        # Oracle selection rescores every causal key once, forward only.
+        selection = sum(2 * cfg.num_heads * cfg.head_dim * length for layer in self.layers if layer.attention.selects)
+        mtp = 0
+        if self.mtp is not None:
+            mtp = cfg.mtp_steps * (6 * (self._matmul_parameters([self.mtp], active=True) + head) + 3 * per_key * window)
+        return {
+            "matmul_backbone": backbone, "attention_forward": attention, "selection_forward": selection,
+            "forward_nonembed": 2 * backbone + attention + selection, "lm_head": head, "mtp_train": mtp,
+            "train": float(6 * (backbone + head) + 3 * attention + selection + mtp),
+        }
+
     def estimate_flops(self, sequence_length):
         """Forward+backward FLOPs per token, counting the sparse attention work, MTP included."""
-        cfg, length = self.config, sequence_length
-        matmul = self._matmul_parameters(self._backbone(), active=True) + self.lm_head.weight.numel()
-        kinds = list(cfg.layout)
-        if self.mtp is not None:
-            matmul += cfg.mtp_steps * (self._matmul_parameters([self.mtp], active=True) + self.lm_head.weight.numel())
-            kinds += ["S"] * cfg.mtp_steps
-        window = min(cfg.window, length)
-        keys = {"S": window, "F": length, "G": length, "P": min(cfg.topk + cfg.window, length)}
-        per_key = 12 * cfg.num_heads * cfg.head_dim
-        mixing = sum(per_key * keys[kind] for kind in kinds)
-        if cfg.decoder_local == "gated":
-            mixing += per_key * window * sum(kind in "GP" for kind in cfg.layout)
-        # Oracle selection rescores every causal key once, forward only.
-        mixing += sum(2 * cfg.num_heads * cfg.head_dim * length for layer in self.layers if layer.attention.selects)
-        return float(6 * matmul + mixing)
+        return self.flop_counts(sequence_length)["train"]
 
-    def forward(self, tokens, targets=None, *, loss_chunk_size=128, ignore_index=-1):
+    def forward(self, tokens, targets=None, *, loss_chunk_size=128, ignore_index=-1, policy=None):
+        """``policy`` (on-policy distillation / RL, ``ohara.kernels.policy_loss``): a dict with ``ref``
+        (batch, seq) teacher log-probs or advantages of ``targets``, optional ``old`` (batch, seq) rollout
+        log-probs, and the keyword options of ``linear_policy_loss`` (mode, coef, clip, cap). The loss is
+        then the per-token policy-gradient surrogate instead of cross-entropy, and MTP is skipped."""
         cfg = self.config
         if tokens.ndim != 2 or tokens.size(1) < 1:
             raise ValueError("tokens must have shape (batch, nonempty sequence)")
@@ -706,6 +963,9 @@ class HybridCED(nn.Module):
         auxiliary = cfg.router_aux_coef * torch.stack(router_losses).mean()
         if targets is None:
             return Output(self.lm_head(hidden), None, auxiliary)
+        if policy is not None:
+            loss, logp = self._policy_loss(hidden, targets, policy, loss_chunk_size, ignore_index)
+            return Output(None, loss + auxiliary, auxiliary, logp.view_as(targets))
         loss = self._loss(hidden, targets, loss_chunk_size, ignore_index)
         if self.mtp is not None and self.training and tokens.size(1) > 1:
             mtp_targets = targets[:, 1:]
@@ -725,6 +985,15 @@ class HybridCED(nn.Module):
             starts = starts.contiguous()
         return Pass(length, device, cfg.window, cfg.rotary_dim, cfg.rope_theta, backend, self._rope_frequencies,
                     starts=starts, long_frequencies=self._rope_frequencies_long)
+
+    def _policy_loss(self, hidden, targets, policy, loss_chunk_size, ignore_index):
+        from ohara.kernels.policy_loss import linear_policy_loss
+
+        options = {k: v for k, v in policy.items() if k not in ("ref", "old")}
+        old = policy.get("old")
+        return linear_policy_loss(hidden.flatten(0, 1), self.lm_head.weight, targets.flatten(),
+                                  policy["ref"].flatten(), None if old is None else old.flatten(),
+                                  ignore_index=ignore_index, min_rows=loss_chunk_size, **options)
 
     def _loss(self, hidden, targets, loss_chunk_size, ignore_index):
         """Mean cross-entropy; ``loss_chunk_size`` is the smallest row chunk of the fused loss."""

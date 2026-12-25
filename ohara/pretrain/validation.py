@@ -31,16 +31,29 @@ def token_bytes(tokenizer_name, vocab_size):
 
 
 class Validator:
+    """``cfg.source``: a manifest (one validation stream per source), or one token file (an
+    ohara.tokenbin ``.bin``, e.g. scaling_climbmix/validation.bin: a single source named after the
+    file's directory)."""
+
     def __init__(self, cfg, model_cfg, mesh, seq_len, table=None, prefix="val"):
         self.cfg, self.mesh, self.prefix = cfg, mesh, prefix
-        manifest = load_manifest(cfg.source)
-        names = [n for n in manifest["sources"] if not cfg.sources or n in cfg.sources]
         self.loaders = {}
-        for name in names:
-            single = {"root": manifest["root"], "sources": {name: manifest["sources"][name]},
-                      "phases": [{"start_tokens": 0, "weights": {name: 1.0}}]}
-            self.loaders[name] = MixtureBatches(single, seq_len, cfg.micro_batch, mesh.batch_rank, mesh.dims.batch,
-                                                seed=0, prefetch=0)
+        if str(cfg.source).endswith(".bin"):
+            from pathlib import Path
+
+            from .loader import TokenBinBatches
+
+            name = Path(cfg.source).parent.name or "validation"
+            self.loaders[name] = TokenBinBatches(cfg.source, seq_len, cfg.micro_batch, mesh.batch_rank,
+                                                 mesh.dims.batch, seed=0)
+        else:
+            manifest = load_manifest(cfg.source)
+            names = [n for n in manifest["sources"] if not cfg.sources or n in cfg.sources]
+            for name in names:
+                single = {"root": manifest["root"], "sources": {name: manifest["sources"][name]},
+                          "phases": [{"start_tokens": 0, "weights": {name: 1.0}}]}
+                self.loaders[name] = MixtureBatches(single, seq_len, cfg.micro_batch, mesh.batch_rank,
+                                                    mesh.dims.batch, seed=0, prefetch=0)
         self.start = {name: loader.state_dict() for name, loader in self.loaders.items()}
         table = token_bytes(cfg.tokenizer, model_cfg.vocab_size) if table is None else table
         self.bytes = table.to(mesh.device)

@@ -142,6 +142,41 @@ class SFTSection:
 
 
 @dataclass
+class OPDSection:
+    """On-policy distillation (ohara.opd, docs/posttraining_research/opd_plan.md). With ``enabled`` the
+    loss is ``ohara.kernels.policy_loss`` on rollout batches from ``ohara.opd.loop`` instead of data
+    shards (token-weighted like SFT), and the weights are pushed to the student engines every step.
+
+    Loss: ``mode`` opd (teacher log-prob reference) | adv (given advantages); advantage clipped to
+    +-``clip``; mismatch ``correction`` none | tis | icepop with ratio band [``lo``, ``hi``]."""
+
+    enabled: bool = False
+    config: str = ""          # the rollout config (YAML, ohara.opd.loop.LoopConfig): engines, teachers, prompts
+    mode: str = "opd"
+    coef: float = 1.0
+    clip: float = 5.0
+    correction: str = "icepop"
+    lo: float = 0.5
+    hi: float = 2.0
+    sync_every: int = 1       # push weights every N optimizer steps
+    max_lag: int = 2          # drop samples whose oldest token is more than this many versions behind
+    # MoE router frozen (requested in the OPD thread Nov 8, approved by the coordinator on the merits: routing stays
+    # consistent between engine and trainer; MiMo-V2.6 froze it after load imbalance 0.78 -> 2.0 in 20 RL steps).
+    # Router weights never move (grads zeroed before clipping, weights restored after each step); set
+    # runtime.router_bias_update=False too. bias_unfreeze_load > 0: switch the bias update back on when the median
+    # (last 20 steps) encoder/decoder max expert load exceeds it (INCIDENTS S21).
+    freeze_router: bool = True
+    bias_unfreeze_load: float = 3.0
+    pause_mode: str = "abort"  # weight-sync pause: abort (safe; prompts re-queued) | keep (PipelineRL, needs plugin PASS)
+    # Stop rules (checked every step; a weights checkpoint is saved first): NaN loss; reverse KL > kl_stop_factor x its
+    # first-10-step mean; truncation or loop fraction rising for rise_window steps (mean of the last window > prev
+    # window by rise_margin abs); bias already unfrozen and median max expert load still > 3 for 20 more steps.
+    kl_stop_factor: float = 4.0
+    rise_window: int = 10
+    rise_margin: float = 0.05
+
+
+@dataclass
 class EvalSection:
     """In-trainer validation (ohara.pretrain.validation): loss and bpb per manifest source."""
 
@@ -304,6 +339,7 @@ class PretrainConfig:
     data: DataSection = field(default_factory=DataSection)
     context: ContextSection = field(default_factory=ContextSection)
     sft: SFTSection = field(default_factory=SFTSection)
+    opd: OPDSection = field(default_factory=OPDSection)
     checkpoint: CheckpointSection = field(default_factory=CheckpointSection)
     eval: EvalSection = field(default_factory=EvalSection)
     bench: BenchSection = field(default_factory=BenchSection)

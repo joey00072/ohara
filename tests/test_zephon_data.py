@@ -190,3 +190,29 @@ def test_from_source(manifest, tmp_path):
     mix = MixtureBatches(manifest, SEQ, 1, 0, 1, seed=3, prefetch=0)
     assert sorted(steps([loader], 1)[0]) == sorted(tuple(mix.sequence(g).tolist()) for g in range(4))
     loader.close()
+
+
+def test_make_loader_dispatches_zephon(manifest, tmp_path):
+    """cfg.data.source = "zephon:<manifest>?..." builds a pretokenized ZephonBatches whose steps equal
+    MixtureBatches over the same manifest; a plain manifest path still gives MixtureBatches."""
+    from types import SimpleNamespace as NS
+
+    from ohara.pretrain.loader import make_loader
+
+    path = tmp_path / "m.json"
+    path.write_text(json.dumps(manifest))
+
+    def build(source, rank, world):
+        cfg = NS(data=NS(source=source, seed=3, prefetch=0), batch=NS(seq_len=SEQ, micro_batch=2))
+        return make_loader(NS(vocab_size=500), cfg, NS(batch_rank=rank, dims=NS(batch=world)))
+
+    agg = tmp_path / "agg-dispatch"
+    group = [build(f"zephon:{path}?lanes=4&chunk=2&workers=2&aggregate={agg}&run_id=d", r, 2) for r in range(2)]
+    assert all(isinstance(g, ZephonBatches) for g in group)
+    assert [(g.lanes, g.chunk, g.rank, g.world, g.seed) for g in group] == [(4, 2, r, 2, 3) for r in range(2)]
+    got = steps(group, 3)
+    assert group[0].names == ["a", "b", "c"] and group[0]._phase(0) == 0 and len(group[0].phases) == 2
+    save(group)
+    mix = MixtureBatches(manifest, SEQ, 1, 0, 1, seed=3, prefetch=0)
+    assert got == [sorted(tuple(mix.sequence(g).tolist()) for g in range(t * 8, (t + 1) * 8)) for t in range(3)]
+    assert isinstance(build(str(path), 0, 1), MixtureBatches)

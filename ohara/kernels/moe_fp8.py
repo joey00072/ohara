@@ -19,6 +19,8 @@ import torch.nn.functional as F
 
 from ohara.kernels import moe
 
+from ohara.kernels._specialization import no_specialize, runtime_scalars
+
 try:
     import triton
     import triton.language as tl
@@ -96,7 +98,7 @@ def quantize_weights(w_gate: torch.Tensor, w_up: torch.Tensor, w_down: torch.Ten
 if triton is not None:
     from ohara.kernels.moe import mx_exponent
 
-    @triton.jit
+    @triton.jit(do_not_specialize=no_specialize('P'))
     def _gather_quantize_kernel(X, SRC, SROW, OB, OQ, OE, P, D: tl.constexpr, C: tl.constexpr, CP: tl.constexpr,
                                 BR: tl.constexpr, BD: tl.constexpr, GATHER: tl.constexpr, WRITE_B: tl.constexpr):
         # Rows x[src] (or x) in 1x32 MXFP8 (RCEIL), scales straight into the swizzled layout at row
@@ -122,7 +124,8 @@ if triton is not None:
         inner = ((srow % 32) * 16 + ((srow % 128) // 32) * 4)[:, None] + (c % 4)[None, :]
         tl.store(OE + tile * 512 + inner, (exponent + 127).to(tl.uint8), cmask)
 
-    @triton.jit
+    @triton.jit(do_not_specialize=no_specialize('R', 'sg', 'PADDED'))
+    @runtime_scalars('PADDED')
     def _quantize_rows_kernel(X, OQ, OE, R, K, sg, sr, sk, PADDED: tl.constexpr, CP: tl.constexpr,
                               BR: tl.constexpr, BK: tl.constexpr):
         # (G, R, K) with any strides -> contiguous E4M3 (G, R, K) + per-group swizzled E8M0 scales.

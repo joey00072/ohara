@@ -56,6 +56,12 @@ def check_supported(cfg):
         raise NotImplementedError("decoding supports decoder_local=forced only (no own-KV SWA branch)")
     if cfg.bridge == "fa" and "G" in cfg.layout:
         raise NotImplementedError("decoding supports bridge=last or bridge=none, not bridge=fa")
+    if getattr(cfg, "short_conv", "none") != "none":
+        raise NotImplementedError("decoding does not implement short_conv (no convolution state cache)")
+    if getattr(cfg, "rel_bias", False):
+        raise NotImplementedError("decoding does not implement rel_bias")
+    if "K" in cfg.layout:
+        raise NotImplementedError("decoding does not implement K (Kimi Delta) layers")
 
 
 @dataclass

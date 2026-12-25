@@ -6,6 +6,7 @@ LAYER_KINDS = {
     "F": "full causal attention with its own KV (NoPE); a KV-bridging source",
     "G": "global attention whose KV is projected from a bridged hidden state (NoPE)",
     "P": "token-sparse attention reusing the latest F/G layer's KV and selection",
+    "K": "Kimi Delta Attention (gated delta rule, per-channel decay): a linear-time recurrent mixer, no KV",
 }
 
 
@@ -56,6 +57,9 @@ class Config:
     num_experts: int = 8
     top_k: int = 2
     expert_dim: int = 64
+    # Width of the always-on shared expert: 0 = ``expert_dim`` (one routed expert's width), > 0 = that
+    # width (pin it when sweeping expert granularity), < 0 = no shared expert.
+    shared_expert_dim: int = 0
     # Routed gate/up storage: "split" (w_gate, w_up) or "w13" (one interleaved parameter, no
     # per-step gate/up cache or gradient split; see GroupedMoE).
     expert_layout: str = "split"
@@ -96,6 +100,38 @@ class Config:
     # top-k selection, the n-gram convolution and MTP are all restricted (MTP predictions whose
     # input straddles a boundary are ignored), so each document's logits equal running it alone.
     document_mask: bool = False
+    # Short causal depthwise convolutions over ``short_conv_size`` tokens, each ``x + conv(x)``; a
+    # "+"-joined set of: "kv", the keys and values of every S/F/G layer before the K norm (Inkling's
+    # k/v sconv); "canon", each sublayer's input (Canon-A before attention, Canon-C before the MoE;
+    # Allen-Zhu, Physics of LMs 4.1); "post", each sublayer's output before the residual write
+    # (Inkling's post-attention/post-MLP convolution). "none" = off.
+    short_conv: str = "none"
+    short_conv_size: int = 4
+    # "all", or "encoder": the decoder keeps no "canon"/"post" convolution on its own hidden states, so
+    # prefill can skip the decoder layers (G layers' "kv" convolution reads the encoder output and stays).
+    short_conv_scope: str = "all"
+    # Inkling's learned relative logits: each token projects a ``rel_dim`` vector per head (learned
+    # per-head scale, L2-clipped at ``rel_clip``) that mixes a layer's (rel_dim, extent) table of
+    # bias-vs-distance profiles into one additive logit per backward distance; zero beyond the extent
+    # (``rel_extent``, the window on S layers). Runs every attention kind densely in PyTorch (a quality
+    # screen, not a fast path); top-k selection still scores content only.
+    rel_bias: bool = False
+    rel_dim: int = 16
+    rel_extent: int = 1024
+    rel_clip: float = 8.0
+    # Layer kinds that get the relative logits (subset of "SFGP"). S/F/G run them fused on
+    # FlexAttention; P layers only on the dense reference path (their per-step top-k selection has no
+    # fast biased kernel yet), so "SFG" keeps P on the Triton sparse-index kernel.
+    rel_layers: str = "SFGP"
+    # Storage dtype of the fused path's (B, T, H, E) relative logits and their gradient: "float32", or
+    # "bfloat16" (half the memory traffic, ~2 ms per layer at 12 x 4k, width 1024; logits rounded to BF16).
+    rel_logits_dtype: str = "float32"
+    # Sigmoid gate on each head's attention output (Qwen3-Next / Qwen3.8); False = plain Qwen3 attention.
+    attn_output_gate: bool = True
+
+    @property
+    def short_convs(self):
+        return frozenset() if self.short_conv == "none" else frozenset(self.short_conv.split("+"))
 
     def __post_init__(self):
         self.ngram_layers = tuple(self.ngram_layers)
@@ -120,8 +156,16 @@ class Config:
             self.branches = 1
         if self.num_heads % self.swa_kv_heads or self.num_heads % self.global_kv_heads:
             raise ValueError("query heads must be divisible by KV heads")
-        if self.rotary_dim % 2 or not 0 < self.rotary_dim <= self.head_dim:
-            raise ValueError("rotary_dim must be even and fit the head")
+        if self.rotary_dim % 2 or not 0 <= self.rotary_dim <= self.head_dim:
+            raise ValueError("rotary_dim must be even and fit the head (0 = no RoPE anywhere)")
+        if not self.short_convs <= {"kv", "canon", "post"} or self.short_conv_size < 1:
+            raise ValueError("short_conv must be none or a +-joined set of kv, canon, post")
+        if self.short_conv_scope not in {"all", "encoder"}:
+            raise ValueError("short_conv_scope must be all or encoder")
+        if self.rel_logits_dtype not in {"float32", "bfloat16"}:
+            raise ValueError("rel_logits_dtype must be float32 or bfloat16")
+        if not set(self.rel_layers) <= set("SFGP"):
+            raise ValueError("rel_layers must be a subset of SFGP")
         if self.window < 1 or self.topk < 0:
             raise ValueError("window must be positive and topk nonnegative")
         if self.top_k > self.num_experts:

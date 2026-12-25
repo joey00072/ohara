@@ -190,12 +190,15 @@ class ZephonBatches:
                 manifest = load_manifest(manifest)
             self.chunk = chunk or 8
             self.mixture = MixtureBatches(manifest, seq_len, 1, 0, 1, seed=seed, prefetch=0)
+            self.names, self.phases = self.mixture.names, self.mixture.phases  # for the trainer's data metrics
             pipeline = zephon.Pipeline(_manifest_work(self.mixture, self.chunk)).batch(1)
         elif mode == "streaming":
             self.chunk = chunk or 1024
             self.mixture = None
             pipeline, self.names = _stream_pipeline(manifest, seq_len, seed, tokenizer, self.chunk, workers)
             self.tokens = dict.fromkeys(self.names, 0)
+            weights = manifest["phases"][0]["weights"]
+            self.phases = [[weights[n] for n in self.names]]
         else:
             raise ValueError(f"unknown mode {mode!r}")
         if coord is None:
@@ -234,6 +237,10 @@ class ZephonBatches:
         return self
 
     __next__ = next_batch
+
+    def _phase(self, g: int) -> int:
+        """Phase of global sequence ``g`` (as ``MixtureBatches._phase``; streaming has one)."""
+        return self.mixture._phase(g) if self.mixture is not None else 0
 
     def consumed(self) -> dict[str, int]:
         """Pretokenized: sequences per source so far over all ranks (exact at step boundaries when

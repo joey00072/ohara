@@ -30,6 +30,8 @@ import importlib.util
 import torch
 import torch.nn.functional as F
 
+from ohara.kernels._specialization import no_specialize, runtime_scalars
+
 try:
     import triton
     import triton.language as tl
@@ -107,12 +109,14 @@ def _use_triton(q, backend):
 if triton is not None:
     LOG2E = tl.constexpr(1.4426950408889634)
 
-    @triton.jit
-    def _window_fwd(Q, K, V, O, L, S, TQ, TK, W, scale,
+    @triton.jit(do_not_specialize=no_specialize('TQ', 'TK', 'W', 'EXT'))
+    def _window_fwd(Q, K, V, O, L, S, R, TQ, TK, W, EXT, scale,
                     H: tl.constexpr, HK: tl.constexpr, G: tl.constexpr, D: tl.constexpr,
-                    BM: tl.constexpr, BN: tl.constexpr, STORE_O: tl.constexpr, DOC: tl.constexpr):
+                    BM: tl.constexpr, BN: tl.constexpr, STORE_O: tl.constexpr, DOC: tl.constexpr,
+                    BIAS: tl.constexpr = False):
         """Rows are (query, head-in-group) pairs of one KV head; keys j with 0 <= p - j < W.
-        DOC: also j >= S[b, query] (the query's document start), skipping blocks before it."""
+        DOC: also j >= S[b, query] (the query's document start), skipping blocks before it.
+        BIAS: score += R[b, t, h, p - j] for p - j < EXT (relative logits, (B, TQ, H, EXT))."""
         pid, bh = tl.program_id(0), tl.program_id(1)
         b, hk = (bh // HK).to(tl.int64), bh % HK
         shift = TK - TQ
@@ -139,6 +143,9 @@ if triton is not None:
             keep = (dist >= 0) & (dist < W)
             if DOC:
                 keep = keep & (n[None, :] >= first[:, None])
+            if BIAS:
+                bias = tl.load(R + head_row[:, None] * EXT + dist, keep & (dist < EXT) & live[:, None], 0.)
+                s = s + bias.to(tl.float32) * LOG2E
             s = tl.where(keep, s, -float("inf"))
             m_new = tl.maximum(m, tl.max(s, 1))
             m_safe = tl.where(m_new == -float("inf"), 0., m_new)
@@ -155,10 +162,11 @@ if triton is not None:
             tl.store(O + head_row[:, None] * D + d[None, :], (acc / s_sum[:, None]).to(O.dtype.element_ty),
                      live[:, None])
 
-    @triton.jit
-    def _window_dq(Q, K, V, DO, L, DELTA, DQ, S, TQ, TK, W, scale,
+    @triton.jit(do_not_specialize=no_specialize('TQ', 'TK', 'W', 'EXT'))
+    def _window_dq(Q, K, V, DO, L, DELTA, DQ, S, R, DR, TQ, TK, W, EXT, scale,
                    H: tl.constexpr, HK: tl.constexpr, G: tl.constexpr, D: tl.constexpr,
-                   BM: tl.constexpr, BN: tl.constexpr, DOC: tl.constexpr):
+                   BM: tl.constexpr, BN: tl.constexpr, DOC: tl.constexpr, BIAS: tl.constexpr = False):
+        """BIAS: also the relative logits' gradient DR[b, t, h, p - j] = dS (each entry once: plain stores)."""
         pid, bh = tl.program_id(0), tl.program_id(1)
         b, hk = (bh // HK).to(tl.int64), bh % HK
         shift = TK - TQ
@@ -187,15 +195,20 @@ if triton is not None:
             keep = (dist >= 0) & (dist < W) & live[:, None]
             if DOC:
                 keep = keep & (n[None, :] >= first[:, None])
+            if BIAS:
+                band = keep & (dist < EXT)
+                s = s + tl.load(R + head_row[:, None] * EXT + dist, band, 0.).to(tl.float32) * LOG2E
             p = tl.where(keep, tl.exp2(s - lse[:, None]), 0.)
             ds = p * (tl.dot(do, tl.trans(v)) - delta[:, None])
+            if BIAS:
+                tl.store(DR + head_row[:, None] * EXT + dist, ds.to(DR.dtype.element_ty), band)
             dq += tl.dot(ds.to(k.dtype), k)
         tl.store(DQ + head_row[:, None] * D + d[None, :], (dq * scale).to(DQ.dtype.element_ty), live[:, None])
 
-    @triton.jit
-    def _window_dkv(Q, K, V, DO, L, DELTA, DK, DV, S, E, TQ, TK, W, scale,
+    @triton.jit(do_not_specialize=no_specialize('TQ', 'TK', 'W', 'EXT'))
+    def _window_dkv(Q, K, V, DO, L, DELTA, DK, DV, S, E, R, TQ, TK, W, EXT, scale,
                     H: tl.constexpr, HK: tl.constexpr, G: tl.constexpr, D: tl.constexpr,
-                    BM: tl.constexpr, BN: tl.constexpr, DOC: tl.constexpr):
+                    BM: tl.constexpr, BN: tl.constexpr, DOC: tl.constexpr, BIAS: tl.constexpr = False):
         """Key-block-centric: queries with 0 <= p - j < W, no atomics. DOC: also S[b, p] <= j,
         and queries stop at the last document end E of the block's keys."""
         pid, bh = tl.program_id(0), tl.program_id(1)
@@ -227,6 +240,9 @@ if triton is not None:
             keep = (dist >= 0) & (dist < W) & live[:, None]
             if DOC:
                 keep = keep & (n[None, :] >= tl.load(S + b * TQ + t, live, TK)[:, None])
+            if BIAS:
+                bias = tl.load(R + head_row[:, None] * EXT + dist, keep & (dist < EXT), 0.)
+                s = s + bias.to(tl.float32) * LOG2E
             p = tl.where(keep, tl.exp2(s - lse[:, None]), 0.)
             dv += tl.dot(tl.trans(p.to(do.dtype)), do)
             ds = p * (tl.dot(do, tl.trans(v)) - delta[:, None])
@@ -272,7 +288,7 @@ if triton is not None:
             tl.store(BUF + row[:, None] + d[None, :], dk.to(BUF.dtype.element_ty), ok[:, None])
             tl.store(BUF + row[:, None] + D + d[None, :], dv.to(BUF.dtype.element_ty), ok[:, None])
 
-    @triton.jit
+    @triton.jit(do_not_specialize=no_specialize('TQ', 'TK', 'W', 'NBLK'))
     def _sparse_plan(I, UK, UB, MODE, UC, TQ, TK, W, NBLK,
                      NI: tl.constexpr, BQ: tl.constexpr, NS: tl.constexpr, RATIO4: tl.constexpr, NW: tl.constexpr,
                      S, DOC: tl.constexpr):
@@ -309,7 +325,7 @@ if triton is not None:
         else:
             tl.store(UK + rec + e, tl.where(ok, idx, -1), e < BQ * (NI + NW))
 
-    @triton.jit
+    @triton.jit(do_not_specialize=no_specialize('TQ', 'TK', 'W', 'NBLK'))
     def _union_fwd(Q, K, V, UK, UB, UC, MODE, O, L, TQ, TK, W, NBLK, scale,
                    H: tl.constexpr, HK: tl.constexpr, G: tl.constexpr, D: tl.constexpr,
                    NI: tl.constexpr, BQ: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr,
@@ -361,7 +377,7 @@ if triton is not None:
         tl.store(O + head_row[:, None] * D + d[None, :], (acc / s_sum[:, None]).to(O.dtype.element_ty), live[:, None])
         tl.store(L + head_row, (m + tl.log2(s_sum)) / LOG2E, live)
 
-    @triton.jit
+    @triton.jit(do_not_specialize=no_specialize('TQ', 'TK', 'W', 'NBLK'))
     def _pair_fwd(Q, K, V, UK, MODE, O, L, TQ, TK, W, NBLK, scale,
                   H: tl.constexpr, HK: tl.constexpr, G: tl.constexpr, D: tl.constexpr,
                   NI: tl.constexpr, BQ: tl.constexpr, BG: tl.constexpr, BN: tl.constexpr,
@@ -402,7 +418,7 @@ if triton is not None:
         tl.store(O + head_row[:, None] * D + d[None, :], (acc / s_sum[:, None]).to(O.dtype.element_ty), live[:, None])
         tl.store(L + head_row, (m + tl.log2(s_sum)) / LOG2E, live)
 
-    @triton.jit
+    @triton.jit(do_not_specialize=no_specialize('TQ', 'TK', 'NBLK', 'G0', 'C0'))
     def _union_bwd(Q, K, V, DO, L, DELTA, UK, UB, UC, MODE, RANK, OFFS, DQW, DQ, BUF, TQ, TK, NBLK, G0, C0, scale,
                    H: tl.constexpr, HK: tl.constexpr, G: tl.constexpr, D: tl.constexpr,
                    NI: tl.constexpr, BQ: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr,
@@ -440,7 +456,7 @@ if triton is not None:
         dq = dq * scale + tl.load(DQW + head_row[:, None] * D + d[None, :], live[:, None], 0.)
         tl.store(DQ + head_row[:, None] * D + d[None, :], dq.to(DQ.dtype.element_ty), live[:, None])
 
-    @triton.jit
+    @triton.jit(do_not_specialize=no_specialize('TQ', 'TK', 'NBLK', 'G0', 'C0'))
     def _pair_bwd(Q, K, V, DO, L, DELTA, UK, UB, UC, MODE, RANK, OFFS, DQW, DQ, BUF, TQ, TK, NBLK, G0, C0, scale,
                   H: tl.constexpr, HK: tl.constexpr, G: tl.constexpr, D: tl.constexpr,
                   NI: tl.constexpr, BQ: tl.constexpr, BG: tl.constexpr, BN: tl.constexpr,
@@ -475,7 +491,7 @@ if triton is not None:
         dq = dq * scale + tl.load(DQW + head_row[:, None] * D + d[None, :], live[:, None], 0.)
         tl.store(DQ + head_row[:, None] * D + d[None, :], dq.to(DQ.dtype.element_ty), live[:, None])
 
-    @triton.jit
+    @triton.jit(do_not_specialize=no_specialize('ROWS'))
     def _row_dot(A, B, OUT, ROWS, D: tl.constexpr, BR: tl.constexpr):
         r = tl.program_id(0) * BR + tl.arange(0, BR)
         off = r.to(tl.int64)[:, None] * D + tl.arange(0, D)[None, :]
@@ -483,7 +499,7 @@ if triton is not None:
         b = tl.load(B + off, (r < ROWS)[:, None], 0.).to(tl.float32)
         tl.store(OUT + r, tl.sum(a * b, 1), r < ROWS)
 
-    @triton.jit
+    @triton.jit(do_not_specialize=no_specialize('C0'))
     def _record_reduce(BUF, OFFS, DKW, DVW, DK, DV, C0,
                        HK: tl.constexpr, D: tl.constexpr, BE: tl.constexpr, LAST: tl.constexpr):
         """Key-centric, deterministic: dK/dV = window part + the key's records in CSR order."""
@@ -508,7 +524,7 @@ if triton is not None:
             tl.store(DKW + out + d, acc_k)
             tl.store(DVW + out + d, acc_v)
 
-    @triton.jit
+    @triton.jit(do_not_specialize=no_specialize('TQ', 'TK', 'W', 'C0', 'NK'))
     def _selection_probs(Q, K, L, P, S, TQ, TK, W, C0, NK, scale,
                          H: tl.constexpr, HK: tl.constexpr, G: tl.constexpr, D: tl.constexpr,
                          BM: tl.constexpr, BN: tl.constexpr, FILL: tl.constexpr, DOC: tl.constexpr):
@@ -542,7 +558,8 @@ if triton is not None:
         elif FILL:
             tl.store(P + rows[:, None] * NK + n[None, :], tl.full((BM, BN), -1., tl.float32), (n < NK)[None, :])
 
-    @triton.jit
+    @triton.jit(do_not_specialize=no_specialize('ROWS', 'STRIDE', 'BATCH', 'FIRST', 'COLS', 'SQ0', 'STQ'))
+    @runtime_scalars('ROWS', 'STRIDE', 'BATCH', 'FIRST', 'COLS')
     def _selection_end(END, S, ROWS: tl.constexpr, STRIDE: tl.constexpr, BATCH: tl.constexpr,
                        FIRST: tl.constexpr, COLS: tl.constexpr, TOPK: tl.constexpr, BLOCK: tl.constexpr,
                        SQ0, STQ, DOC: tl.constexpr):
@@ -554,7 +571,7 @@ if triton is not None:
             many = count - tl.load(S + (x // STRIDE) * STQ + SQ0 + r, (r < ROWS) & (x < BATCH * STRIDE), 0) > TOPK
         tl.store(END + x, tl.where((r < ROWS) & many, count, 0), x < BATCH * STRIDE)
 
-    @triton.jit
+    @triton.jit(do_not_specialize=no_specialize('TQ', 'TK', 'W', 'C0', 'NK', 'ROWS', 'SQ0', 'STQ'))
     def _select_rows(P, OUT, TQ, TK, W, C0, NK, ROWS,
                      KSEL: tl.constexpr, KP: tl.constexpr, BLOCK: tl.constexpr,
                      CHOSEN, THRESHOLD: tl.constexpr, S, SQ0, STQ, DOC: tl.constexpr):
@@ -668,34 +685,63 @@ def _dims(q, k):
     return dict(H=heads, HK=k.size(2), G=heads // k.size(2), D=dim)
 
 
-def _window_forward(q, k, v, window, store_output=True, bm=128, bn=64, starts=None):
-    """``starts`` (B, Lq) int32: restrict each query to keys at or after its document start."""
+# (BM, BN, num_warps, num_stages) of the window kernels: plain, and with relative logits (BIAS). The
+# BIAS tiles are from scripts/ladder/sweep_window_tiles.py on GB300 (12 x 4096, 8 query heads / 1 KV
+# head, extent 1024): fwd 2.11 -> 1.44 ms, dQ 2.24 -> 1.52, dKV 2.93 -> 1.81 vs the plain path's tiles.
+_WINDOW_TILES = {"fwd": (128, 64, 8, 2), "dq": (128, 32, 8, 2), "dkv": (64, 64, 8, 2),
+                 "fwd_bias": (64, 128, 4, 1), "dq_bias": (64, 128, 4, 1), "dkv_bias": (64, 128, 8, 2)}
+
+
+def _window_tiles(name, bias, bm, bn, dtype=torch.bfloat16):
+    """Explicit ``bm``/``bn`` win; else ``_WINDOW_TILES`` (the BIAS tiles are tuned for 16-bit inputs:
+    FP32 inputs, twice the shared memory per tile, keep the plain path's tiles)."""
+    biased = bias is not None and dtype in (torch.bfloat16, torch.float16)
+    tile_bm, tile_bn, warps, stages = _WINDOW_TILES[name + ("_bias" if biased else "")]
+    return bm or tile_bm, bn or tile_bn, warps, stages
+
+
+def _bias_args(bias):
+    """(pointer, extent, BIAS flag) for the window kernels' relative logits (B, Lq, H, extent)."""
+    return (bias, bias.size(-1), True) if bias is not None else (None, 1, False)
+
+
+def _window_forward(q, k, v, window, store_output=True, bm=None, bn=None, starts=None, bias=None):
+    """``starts`` (B, Lq) int32: restrict each query to keys at or after its document start.
+    ``bias`` (B, Lq, H, E) contiguous: additive relative logits by distance ``p - j < E``."""
+    bm, bn, warps, stages = _window_tiles("fwd", bias, bm, bn, q.dtype)
     out = torch.empty_like(q) if store_output else q
     lse = torch.empty(q.shape[:3], device=q.device, dtype=torch.float32)
     dims = _dims(q, k)
     grid = (triton.cdiv(q.size(1) * dims["G"], bm), q.size(0) * dims["HK"])
     doc = dict(DOC=starts is not None)
-    _window_fwd[grid](q, k, v, out, lse, lse if starts is None else starts, q.size(1), k.size(1), window,
-                      q.size(3) ** -0.5, **dims, BM=bm, BN=bn, STORE_O=store_output, **doc, num_warps=8,
-                      num_stages=2)
+    r, extent, flag = _bias_args(bias)
+    _window_fwd[grid](q, k, v, out, lse, lse if starts is None else starts, lse if r is None else r,
+                      q.size(1), k.size(1), window, extent, q.size(3) ** -0.5, **dims, BM=bm, BN=bn,
+                      STORE_O=store_output, **doc, BIAS=flag, num_warps=warps, num_stages=stages)
     return out, lse
 
 
-def _window_dq_into(q, k, v, do, lse, delta, dq, window, bm=128, bn=32, starts=None):
+def _window_dq_into(q, k, v, do, lse, delta, dq, window, bm=None, bn=None, starts=None, bias=None, dbias=None):
+    bm, bn, warps, stages = _window_tiles("dq", bias, bm, bn, q.dtype)
     dims = _dims(q, k)
     doc = dict(DOC=starts is not None)
+    r, extent, flag = _bias_args(bias)
     _window_dq[(triton.cdiv(q.size(1) * dims["G"], bm), q.size(0) * dims["HK"])](
-        q, k, v, do, lse, delta, dq, lse if starts is None else starts, q.size(1), k.size(1), window,
-        q.size(3) ** -0.5, **dims, BM=bm, BN=bn, **doc, num_warps=8, num_stages=2)
+        q, k, v, do, lse, delta, dq, lse if starts is None else starts, lse if r is None else r,
+        lse if dbias is None else dbias, q.size(1), k.size(1), window, extent,
+        q.size(3) ** -0.5, **dims, BM=bm, BN=bn, **doc, BIAS=flag, num_warps=warps, num_stages=stages)
 
 
-def _window_dkv_into(q, k, v, do, lse, delta, dk, dv, window, bm=64, bn=64, starts=None, ends=None):
+def _window_dkv_into(q, k, v, do, lse, delta, dk, dv, window, bm=None, bn=None, starts=None, ends=None, bias=None):
     """``ends`` (B, Lk) int32: each key's document end, bounding the queries that can see it."""
+    bm, bn, warps, stages = _window_tiles("dkv", bias, bm, bn, q.dtype)
     dims = _dims(q, k)
     doc = dict(DOC=starts is not None)
+    r, extent, flag = _bias_args(bias)
     _window_dkv[(triton.cdiv(k.size(1), bn), q.size(0) * dims["HK"])](
         q, k, v, do, lse, delta, dk, dv, lse if starts is None else starts, lse if ends is None else ends,
-        q.size(1), k.size(1), window, q.size(3) ** -0.5, **dims, BM=bm, BN=bn, **doc, num_warps=8, num_stages=2)
+        lse if r is None else r, q.size(1), k.size(1), window, extent, q.size(3) ** -0.5, **dims, BM=bm, BN=bn,
+        **doc, BIAS=flag, num_warps=warps, num_stages=stages)
 
 
 def _delta(grad, out):
@@ -1024,6 +1070,130 @@ def _flex_window_mask(length, keys, window, device, block=128):
 @functools.cache
 def _flex_attention():
     return torch.compile(torch.nn.attention.flex_attention.flex_attention, dynamic=False)
+
+
+def relative_bias_attention(q, k, v, rel_logits, window=0, block=128, backend="auto"):
+    """Causal attention plus Inkling's relative logits.
+
+    ``rel_logits`` (B, H, Lq, E): per-query logits by backward distance, ``score += rel_logits[b, h,
+    i, i - j]`` for ``0 <= i - j < E`` (zero beyond); differentiable. ``window`` > 0 restricts to the
+    last ``window`` keys (S layers), else full causal (F/G layers). (B, L, H, D) layout, GQA from the
+    shapes, Lq == Lk; default 1/sqrt(D) scale. ``backend``: "auto"/"triton" (``relative_attention``,
+    the fast path) or "flex" (FlexAttention with the logits captured in a score_mod: the reference
+    fused path, ~15x slower at 4k).
+    """
+    if backend == "flex":
+        return _relative_flex(q, k, v, rel_logits, window, block)
+    return relative_attention(q, k, v, rel_logits.transpose(1, 2), window)
+
+
+def _relative_flex(q, k, v, rel_logits, window=0, block=128):
+    extent = rel_logits.size(-1)
+    length = q.size(1)
+
+    def score_mod(score, b, h, q_idx, kv_idx):
+        distance = q_idx - kv_idx
+        bias = rel_logits[b, h, q_idx, distance.clamp(0, extent - 1)]
+        return score + torch.where((distance >= 0) & (distance < extent), bias, 0.0)
+
+    mask = _flex_window_mask(length, length, window if window > 0 else length, q.device, block)
+    q_, k_, v_ = (a.transpose(1, 2) for a in (q, k, v))
+    out = _flex_attention()(q_, k_, v_, score_mod=score_mod, block_mask=mask, enable_gqa=q.size(2) != k.size(2))
+    return out.transpose(1, 2)
+
+
+@torch.compiler.assume_constant_result
+def _fa4_available():
+    return _has_fa4()  # a constant for dynamo: no tracing into the import probe
+
+
+def _far_fa4(q):
+    return _FAR_BACKEND != "triton" and q.dtype in (torch.bfloat16, torch.float16) and _fa4_available()
+
+
+_FAR_BACKEND = "auto"  # "triton" forces the Triton kernel for the unbiased far part (tests, no FA4)
+
+
+def _far_forward(q, k, v):
+    """Unbiased causal attention (Lq == Lk, top-left): output and (B, Lq, H) FP32 LSE."""
+    if _far_fa4(q):
+        out, lse = _fa4_fwd(q, k, v, 0)
+        return out, lse.transpose(1, 2)
+    return _window_forward(q, k, v, q.size(1))
+
+
+def _far_backward(q, k, v, out, grad, lse, delta):
+    """Gradients of ``_far_forward`` given the (merged) output, LSE (B, Lq, H) and delta."""
+    if _far_fa4(q) and not torch.are_deterministic_algorithms_enabled():
+        return _fa4_bwd(q, k, v, out, grad, lse.transpose(1, 2).contiguous(), 0)
+    dq, dk, dv = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
+    _window_dq_into(q, k, v, grad, lse, delta, dq, q.size(1))
+    _window_dkv_into(q, k, v, grad, lse, delta, dk, dv, q.size(1))
+    return dq, dk, dv
+
+
+class _RelativeAttention(torch.autograd.Function):
+    """Exact split of causal attention with relative logits that vanish beyond distance E:
+
+    - near band (distance < E, or the S window): the Triton window kernels with the bias added in
+      the score; the dQ kernel writes the bias gradient (each (query, distance) once: no atomics);
+    - far part (full causal only, distance >= E, no bias): queries E.. against keys ..L-E is plain
+      top-left causal attention (FA4 on SM100+, else the Triton kernel);
+
+    merged by log-sum-exp. The backward runs each part with the merged output and LSE (as split-KV
+    attention does), which gives the exact gradient."""
+
+    @staticmethod
+    def forward(ctx, q, k, v, bias, window):
+        length, extent = q.size(1), bias.size(-1)
+        near = window if window > 0 else min(extent, length)
+        out, lse = _window_forward(q, k, v, near, bias=bias)
+        far = window <= 0 and length > extent
+        if far:
+            parts = q[:, extent:].contiguous(), k[:, :length - extent].contiguous(), v[:, :length - extent].contiguous()
+            out_far, lse_far = _far_forward(*parts)
+            lse_near = lse[:, extent:]
+            merged = torch.logaddexp(lse_near, lse_far)
+            tail = (out[:, extent:].float() * (lse_near - merged).exp()[..., None]
+                    + out_far.float() * (lse_far - merged).exp()[..., None])
+            out[:, extent:] = tail.to(out.dtype)
+            lse[:, extent:] = merged
+        ctx.save_for_backward(q, k, v, bias, out, lse)
+        ctx.near, ctx.far = near, far
+        return out
+
+    @staticmethod
+    def backward(ctx, grad):
+        q, k, v, bias, out, lse = ctx.saved_tensors
+        grad = grad.contiguous()
+        delta = _delta(grad, out)
+        dq, dk, dv = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
+        dbias = torch.zeros_like(bias)
+        _window_dq_into(q, k, v, grad, lse, delta, dq, ctx.near, bias=bias, dbias=dbias)
+        _window_dkv_into(q, k, v, grad, lse, delta, dk, dv, ctx.near, bias=bias)
+        if ctx.far:
+            length, extent = q.size(1), bias.size(-1)
+            keys = length - extent
+            dq_far, dk_far, dv_far = _far_backward(
+                q[:, extent:].contiguous(), k[:, :keys].contiguous(), v[:, :keys].contiguous(),
+                out[:, extent:].contiguous(), grad[:, extent:].contiguous(), lse[:, extent:].contiguous(),
+                delta[:, extent:].contiguous())
+            dq[:, extent:] += dq_far
+            dk[:, :keys] += dk_far
+            dv[:, :keys] += dv_far
+        return dq, dk, dv, dbias, None
+
+
+def relative_attention(q, k, v, bias, window=0):
+    """``relative_bias_attention`` with the logits in (B, Lq, H, E) layout (the projection's natural
+    layout: no transpose copy), on the Triton window kernels + FA4 (``_RelativeAttention``).
+    ``window`` > 0: S layers (keys within the window); 0: full causal."""
+    q, k, v = _check_triton(q, k, v)
+    if q.size(1) != k.size(1):
+        raise ValueError("relative attention needs Lq == Lk")
+    if bias.shape[:3] != q.shape[:3]:
+        raise ValueError(f"bias must be (B, Lq, H, E) = {tuple(q.shape[:3])} + (E,), got {tuple(bias.shape)}")
+    return _RelativeAttention.apply(q, k, v, bias.contiguous(), window)
 
 
 # FA4 (flash_attn.cute) as custom ops: opaque to torch.compile, so compiled attention

@@ -109,12 +109,18 @@ class SyntheticBatches(_GlobalSequences):
 
 
 def make_loader(model_cfg, cfg, mesh):
-    """``cfg.data.source``: "synthetic", a W4 mixture manifest (.json), or one token file (an
-    ohara.tokenbin bin, or a single W4 uint32 shard)."""
+    """``cfg.data.source``: "synthetic", a W4 mixture manifest (.json), the same manifest read
+    through Zephon (``"zephon:<manifest.json>?lanes=..&chunk=..&workers=.."``, see
+    ``ohara.pretrain.zephon_data.from_source``), or one token file (an ohara.tokenbin bin, or a
+    single W4 uint32 shard)."""
     source, b = cfg.data.source, cfg.batch
     args = (b.seq_len, b.micro_batch, mesh.batch_rank, mesh.dims.batch)
     if source == "synthetic":
         return SyntheticBatches(model_cfg.vocab_size, *args, seed=cfg.data.seed)
+    if source.startswith("zephon:"):
+        from .zephon_data import from_source
+
+        return from_source(source, *args, seed=cfg.data.seed, prefetch=cfg.data.prefetch)
     if source.endswith(".json"):
         from .data import MixtureBatches
 

@@ -15,10 +15,14 @@ zeros there and the grouped GEMMs skip them.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 
 import torch
 import torch.nn.functional as F
+
+from ohara.kernels._specialization import no_specialize
+from ohara.kernels.moe_quack_configs import pinned_config_kwargs
 
 try:
     import triton
@@ -44,7 +48,7 @@ class RoutePlan:
 
 if triton is not None:
 
-    @triton.jit
+    @triton.jit(do_not_specialize=no_specialize('P'))
     def _route_plan_kernel(ids, position, source, counts, ends, P, K: tl.constexpr, BLOCK: tl.constexpr):
         # One program per expert: count the pairs below and at it, then write the stable
         # sorted rows of its pairs. Deterministic, no atomics, one launch.
@@ -217,7 +221,7 @@ def combine(rows: torch.Tensor, weights: torch.Tensor, position: torch.Tensor,
 
 if triton is not None:
 
-    @triton.jit
+    @triton.jit(do_not_specialize=no_specialize('M', 'E'))
     def _swiglu_forward_kernel(h13, offsets, out, M, H, E, BLOCK_M: tl.constexpr, BLOCK_H: tl.constexpr):
         rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
         cols = tl.arange(0, BLOCK_H)
@@ -230,7 +234,7 @@ if triton is not None:
         act = gate * tl.sigmoid(gate) * up
         tl.store(out + rows[:, None] * H + cols[None, :], act.to(out.dtype.element_ty), mask)
 
-    @triton.jit
+    @triton.jit(do_not_specialize=no_specialize('M', 'E'))
     def _swiglu_backward_kernel(grad, h13, offsets, grad_h13, M, H, E,
                                 BLOCK_M: tl.constexpr, BLOCK_H: tl.constexpr):
         rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
@@ -384,7 +388,7 @@ def moe_experts_reference(x, indices, weights, w_gate, w_up, w_down):
 
 if triton is not None:
 
-    @triton.jit
+    @triton.jit(do_not_specialize=no_specialize('P'))
     def _gather_rows_kernel(X, SRC, OUT, P, D: tl.constexpr, BR: tl.constexpr, BD: tl.constexpr):
         rows = tl.program_id(0) * BR + tl.arange(0, BR)
         cols = tl.arange(0, BD)
@@ -394,7 +398,7 @@ if triton is not None:
         values = tl.load(X + src[:, None] * D + cols[None, :], mask, 0.0)
         tl.store(OUT + rows.to(tl.int64)[:, None] * D + cols[None, :], values, mask)
 
-    @triton.jit
+    @triton.jit(do_not_specialize=no_specialize('T'))
     def _scatter_rows_kernel(X, POSITION, OUT, T, D: tl.constexpr, K: tl.constexpr, BR: tl.constexpr,
                              BD: tl.constexpr):
         # Write-once dispatch: read each token row once, store it to its k sorted rows.
@@ -407,7 +411,7 @@ if triton is not None:
             dest = tl.load(POSITION + rows * K + j, live, 0).to(tl.int64)
             tl.store(OUT + dest[:, None] * D + cols[None, :], values, mask)
 
-    @triton.jit
+    @triton.jit(do_not_specialize=no_specialize('P'))
     def _swiglu_combine_backward_kernel(H13, DA, W, ORDER, DH13, AW, DW, P, H, BM: tl.constexpr, BH: tl.constexpr):
         # da is the unweighted d(act) = g[src] @ w2^T. Router weight gradient <act, da>, then the
         # SwiGLU backward of w * da; aw = w * act feeds the w2 gradient.
@@ -589,12 +593,13 @@ try:
     from quack.gemm_interface import gemm as _quack_gemm
     from quack.gemm_interface import gemm_act as _quack_gemm_act
     from quack.gemm_interface import gemm_dact as _quack_gemm_dact
+    from quack.gemm_interface import gemm_tuned as _quack_gemm_tuner
 except ImportError:  # optional: CPU installs and pre-Hopper GPUs use the torch._grouped_mm path
     _quack_gemm = None
 
 
 def _dact_config(device: torch.device, hidden: int):
-    """SM100 config for the dSwiGLU GEMM; None leaves it to quack's autotuner (as for the other five).
+    """SM100 dSwiGLU config for modes 0/1; None follows the selected tuning mode.
     The epilogue-mod autotuner never tries TMA gathers; with them this GEMM is 4-5% faster at
     16k-32k tokens, h 448/512, load skew 1.8-25 (scripts/bench/moe/tune_quack.py). The other
     GEMMs' autotuned picks are within run-to-run noise of the best swept config."""
@@ -614,12 +619,37 @@ def quack_available(device: torch.device) -> bool:
     return _quack_gemm is not None and device.type == "cuda" and _sm90_plus(device.index or 0)
 
 
+def _quack_tuned() -> bool:
+    """0 uses defaults; pinned uses offline configs; 1 (the default) tunes live."""
+    return os.environ.get("OHARA_QUACK_AUTOTUNE", "1") not in ("0", "pinned")
+
+
+def _quack_config(op, x, rows, experts, dim, hidden):
+    if os.environ.get("OHARA_QUACK_AUTOTUNE", "1") != "pinned" or x.dtype != torch.bfloat16:
+        return None
+    kwargs = pinned_config_kwargs(op, rows, experts, dim, hidden,
+                                 torch.cuda.get_device_capability(x.device)[0])
+    return None if kwargs is None else _QuackConfig(**kwargs)
+
+
+def _quack_mm(a, b, out, config, **kwargs):
+    # Quack's plain gemm wrapper has no config argument. Its undecorated function
+    # accepts one and launches the same kernel, bypassing the exact-shape tuner.
+    # These calls run inside our opaque custom ops, including under torch.compile.
+    if config is not None and a.numel() and out.numel():
+        _quack_gemm_tuner.fn(a, b, out, config=config, **kwargs)
+    else:
+        _quack_gemm(a, b, out=out, tuned=_quack_tuned(), **kwargs)
+
+
 @torch.library.custom_op("ohara::moe_quack_up", mutates_args=())
 def _quack_up(x: torch.Tensor, w13: torch.Tensor, src: torch.Tensor,
               cu: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     h13 = x.new_empty(src.numel(), w13.size(-1))
     act = x.new_empty(src.numel(), w13.size(-1) // 2)
-    _quack_gemm_act(x, w13, activation="swiglu", preact_out=h13, postact_out=act, cu_seqlens_m=cu, A_idx=src)
+    _quack_gemm_act(x, w13, activation="swiglu", preact_out=h13, postact_out=act, cu_seqlens_m=cu, A_idx=src,
+                    config=_quack_config("up", x, src.numel(), cu.numel() - 1, x.size(1), w13.size(-1) // 2),
+                    tuned=_quack_tuned())
     return h13, act
 
 
@@ -632,7 +662,10 @@ def _(x, w13, src, cu):
 def _quack_down(a: torch.Tensor, w: torch.Tensor, cu: torch.Tensor) -> torch.Tensor:
     """Rows of expert e times w[e] (K, N)."""
     out = a.new_empty(a.size(0), w.size(-1))
-    _quack_gemm(a, w, out=out, cu_seqlens_m=cu)
+    op = "dx" if w.stride(-1) != 1 else "down"
+    hidden = w.size(-2) // 2 if op == "dx" else w.size(-2)
+    config = _quack_config(op, a, a.size(0), cu.numel() - 1, w.size(-1), hidden)
+    _quack_mm(a, w, out, config, cu_seqlens_m=cu)
     return out
 
 
@@ -646,9 +679,11 @@ def _quack_dact(grad: torch.Tensor, w_down: torch.Tensor, h13: torch.Tensor, sca
                 cu: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """d(h13) of scale * swiglu(h13) @ w_down given grad[src]; also scale * act and <act, grad[src] @ w_down^T>."""
     dh13, aw = torch.empty_like(h13), h13.new_empty(h13.size(0), h13.size(1) // 2)
+    config = _quack_config("dact", grad, src.numel(), cu.numel() - 1, grad.size(1), w_down.size(1))
     *_, dscale = _quack_gemm_dact(grad, w_down.transpose(1, 2), PreAct=h13, activation="swiglu", dx_out=dh13,
                                   postact_out=aw, colvec_scale=scale, colvec_reduce=True, cu_seqlens_m=cu,
-                                  A_idx=src, config=_dact_config(grad.device, w_down.size(1)))
+                                  A_idx=src, config=config or _dact_config(grad.device, w_down.size(1)),
+                                  tuned=_quack_tuned())
     return dh13, aw, dscale.float()
 
 
@@ -663,12 +698,15 @@ def _quack_wgrad(a: torch.Tensor, g: torch.Tensor, src: torch.Tensor, cu: torch.
     """(E, d, N): a[src_e]^T @ g_e for a (T, d) gathered through src and g (P, N) grouped by cu;
     ``transposed`` returns its (E, N, d) transpose, written directly (M-major epilogue)."""
     experts = cu.numel() - 1
+    op = "wgrad_down" if transposed else "wgrad_up"
+    hidden = g.size(1) if transposed else g.size(1) // 2
+    config = _quack_config(op, a, src.numel(), experts, a.size(1), hidden)
     if transposed:
         out = a.new_empty(experts, g.size(1), a.size(1))
-        _quack_gemm(a.t(), g, out=out.transpose(1, 2), cu_seqlens_k=cu, A_idx=src)
+        _quack_mm(a.t(), g, out.transpose(1, 2), config, cu_seqlens_k=cu, A_idx=src)
     else:
         out = a.new_empty(experts, a.size(1), g.size(1))
-        _quack_gemm(a.t(), g, out=out, cu_seqlens_k=cu, A_idx=src)
+        _quack_mm(a.t(), g, out, config, cu_seqlens_k=cu, A_idx=src)
     return out
 
 
@@ -680,7 +718,7 @@ def _(a, g, src, cu, transposed):
 
 if triton is not None:
 
-    @triton.jit
+    @triton.jit(do_not_specialize=no_specialize('R'))
     def _deinterleave_kernel(X, A, B, R, H: tl.constexpr, BR: tl.constexpr, BH: tl.constexpr):
         rows = tl.program_id(0) * BR + tl.arange(0, BR)
         live = rows < R
@@ -816,7 +854,7 @@ def sorted_pairs(indices: torch.Tensor, num_experts: int) -> tuple[torch.Tensor,
 
 if triton is not None:
 
-    @triton.jit
+    @triton.jit(do_not_specialize=no_specialize('T'))
     def _topk_kernel(X, VALUES, INDICES, T, N, K: tl.constexpr, BR: tl.constexpr, BN: tl.constexpr):
         rows = tl.program_id(0) * BR + tl.arange(0, BR)
         cols = tl.arange(0, BN)
@@ -888,7 +926,7 @@ if triton is not None:
         exponent = tl.minimum(tl.maximum(exponent, -127), 127)
         return exponent, ((127 - exponent) << 23).to(tl.float32, bitcast=True)
 
-    @triton.jit
+    @triton.jit(do_not_specialize=no_specialize('P'))
     def _swiglu_quantize_kernel(H13, SROW, OB, OQ, OE, P, H: tl.constexpr, C: tl.constexpr, CP: tl.constexpr,
                                 BR: tl.constexpr, BH: tl.constexpr):
         rows = tl.program_id(0) * BR + tl.arange(0, BR)

@@ -12,6 +12,8 @@ the producer's elementwise tail into an ``index_select`` and recomputes it for e
 import torch
 import torch.nn.functional as F
 
+from ohara.kernels._specialization import no_specialize
+
 try:
     import triton
     import triton.language as tl
@@ -22,7 +24,7 @@ SWIGLU_ROWS, SWIGLU_WARPS = 8, 8
 GATHER_ROWS, GATHER_WARPS = 4, 4
 
 if triton is not None:
-    @triton.jit
+    @triton.jit(do_not_specialize=no_specialize('M'))
     def _swiglu_forward(H13, OUT, M, H: tl.constexpr, BM: tl.constexpr, BH: tl.constexpr):
         rows = tl.program_id(0) * BM + tl.arange(0, BM)
         cols = tl.arange(0, BH)
@@ -33,7 +35,7 @@ if triton is not None:
         out = (gate * tl.sigmoid(gate)).to(OUT.dtype.element_ty).to(tl.float32) * up  # As F.silu(gate) * up.
         tl.store(OUT + rows.to(tl.int64)[:, None] * H + cols[None, :], out.to(OUT.dtype.element_ty), mask)
 
-    @triton.jit
+    @triton.jit(do_not_specialize=no_specialize('M'))
     def _swiglu_backward(GRAD, H13, DH13, M, H: tl.constexpr, BM: tl.constexpr, BH: tl.constexpr):
         rows = tl.program_id(0) * BM + tl.arange(0, BM)
         cols = tl.arange(0, BH)
@@ -47,7 +49,7 @@ if triton is not None:
         tl.store(DH13 + base, (g * up * sig * (1 + gate * (1 - sig))).to(DH13.dtype.element_ty), mask)
         tl.store(DH13 + base + H, (g * silu).to(DH13.dtype.element_ty), mask)
 
-    @triton.jit
+    @triton.jit(do_not_specialize=no_specialize('P'))
     def _gather(X, SOURCE, OUT, P, D: tl.constexpr, BR: tl.constexpr, BD: tl.constexpr):
         rows = tl.program_id(0) * BR + tl.arange(0, BR)
         cols = tl.arange(0, BD)
@@ -57,7 +59,7 @@ if triton is not None:
         values = tl.load(X + source[:, None] * D + cols[None, :], mask, 0.)
         tl.store(OUT + rows.to(tl.int64)[:, None] * D + cols[None, :], values, mask)
 
-    @triton.jit
+    @triton.jit(do_not_specialize=no_specialize('T'))
     def _sum_rows(GRAD, POSITION, OUT, T, D: tl.constexpr, K: tl.constexpr, BR: tl.constexpr, BD: tl.constexpr):
         rows = tl.program_id(0) * BR + tl.arange(0, BR)
         cols = tl.arange(0, BD)

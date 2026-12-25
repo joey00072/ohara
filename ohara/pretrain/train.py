@@ -366,8 +366,9 @@ class Trainer:
         if mode == "cp" and cfg.runtime.cuda_graphs:
             raise ValueError("context.forward=cp does not run the per-block CUDA graphs; set runtime.cuda_graphs=false")
         self.cp_forward, self.context, self.scaling = mode == "cp", None, None
-        sft = getattr(cfg, "sft", None)
-        self.sft_loss = bool(sft is not None and sft.enabled)
+        sft, opd = getattr(cfg, "sft", None), getattr(cfg, "opd", None)
+        # OPD batches are token-weighted like SFT (mean over the step's trained tokens).
+        self.sft_loss = bool(sft is not None and sft.enabled) or bool(opd is not None and opd.enabled)
         if self.cp_forward:
             from ohara.distributed.context_parallel import ContextParallel
             from ohara.kernels.rope import YaRN
@@ -488,9 +489,11 @@ class Trainer:
         if self.sft_loss:
             # Every micro-batch first: the loss is a mean over the supervised tokens of the whole step.
             batches = [self.loader.next_batch() for _ in range(accum)]
-            weights, supervised = self.sft_weights([targets for _, targets in batches])
+            weights, supervised = self.sft_weights([batch[1] for batch in batches])
         for micro in range(accum):
-            inputs, targets = batches[micro] if self.sft_loss else self.loader.next_batch()
+            batch = batches[micro] if self.sft_loss else self.loader.next_batch()
+            inputs, targets = batch[0], batch[1]
+            policy = self.policy_inputs(batch)
             if mesh.device.type == "cuda":  # pageable copies would sync the host
                 inputs, targets = inputs.pin_memory(), targets.pin_memory()
             inputs = inputs.to(mesh.device, non_blocking=True)
@@ -502,13 +505,18 @@ class Trainer:
             attention_kernels.clear_plans()
             with run.micro_batch(micro == accum - 1), self.autocast:
                 with record_function(f"forward{micro}"):
+                    if self.cp_forward and policy is not None:
+                        raise NotImplementedError("policy losses run on the model path (cp = 1); see opd_plan.md")
                     if self.cp_forward:
                         output = long_context.forward(run.model, inputs, targets, self.context, self.scaling,
                                                       recompute=cfg.context.recompute, offload=cfg.context.offload,
                                                       loss_chunk_size=cfg.runtime.loss_chunk_size)
                     else:
-                        output = run.module(inputs, targets, loss_chunk_size=cfg.runtime.loss_chunk_size)
+                        extra = {} if policy is None else {"policy": policy}
+                        output = run.module(inputs, targets, loss_chunk_size=cfg.runtime.loss_chunk_size, **extra)
                 total = micro_loss(output, accum, None if weights is None else weights[micro])
+                if policy is not None:
+                    self.policy_record(output, targets, policy)
                 with record_function(f"backward{micro}"):
                     total.backward()
             reported = output.loss.detach() if weights is None else total.detach() * accum
@@ -544,10 +552,24 @@ class Trainer:
         timer.mark("optimizer")
         self.step += 1
         self.tokens += cfg.batch.batch_tokens
-        metrics = {"loss": loss, "aux_loss": auxiliary, "grad_norm": grad_norm, "lr": multiplier, **bias_stats}
+        metrics = {"loss": loss, "aux_loss": auxiliary, "grad_norm": grad_norm, "lr": multiplier, **bias_stats,
+                   **self.policy_metrics()}
         if extra:
             metrics |= {"train/supervised_frac": extra[0] / cfg.batch.batch_tokens, "train/supervised_tokens": extra[0]}
         return metrics, events
+
+    # -- policy-loss hooks (ohara.opd.trainer overrides them; plain SFT / pretraining: no-ops) --
+
+    def policy_inputs(self, batch):
+        """``policy=`` for the model's forward from a loader batch, or None for cross-entropy."""
+        return
+
+    def policy_record(self, output, targets, policy):
+        """Accumulate per-micro-batch statistics (on device, no host sync)."""
+
+    def policy_metrics(self):
+        """Step metrics from ``policy_record`` (called once per step, after the host sync)."""
+        return {}
 
     def _router_bias_step(self, run, mesh):
         """The quantile-balancing bias solve (``solve_router_bias``), or with ``runtime.router_bias_update=False``
@@ -720,6 +742,9 @@ class Trainer:
             # 6 x active matmul parameters (incl. LM head), the convention other codebases report.
             "perf/mfu_6n": 6 * self.info["params"]["active_effective"] * tokens_per_s
             / (mesh.world * cfg.runtime.peak_flops),
+            # 6 x active non-embedding parameters (no LM head, no attention): the scaling-law N.
+            "perf/mfu_6n_nonembed": 6 * self.info["params"]["active_transformer_matrices"] * tokens_per_s
+            / (mesh.world * cfg.runtime.peak_flops),
             "perf/step_s": elapsed / steps, "skipped_steps": self.skipped, "data/tokens": self.tokens,
             "clipped_fraction": self.clipped / steps,  # steps whose norm exceeded optim.grad_clip
             **{f"time/{k}_s": v for k, v in timer.times.items()},
@@ -743,7 +768,8 @@ class Trainer:
                      and not k.startswith("time/step")}
             print(f"step {self.step} loss {flat['loss']:.4f} gnorm {flat['grad_norm']:.3f} lr x{flat['lr']:.3f} "
                   f"tok/s/gpu {flat['perf/tokens_per_s_per_gpu']:.0f} "
-                  f"mfu {flat['perf/mfu']:.3f} (6N {flat['perf/mfu_6n']:.3f}) step {flat['perf/step_s']:.3f}s "
+                  f"mfu {flat['perf/mfu']:.3f} (6N {flat['perf/mfu_6n']:.3f}, 6N-nonembed {flat['perf/mfu_6n_nonembed']:.3f}) "
+                  f"step {flat['perf/step_s']:.3f}s "
                   f"moe_max_load {flat.get('moe_max_load', float('nan')):.2f} "
                   f"mem {flat.get('mem/peak_gb', 0):.1f}GB {times}", flush=True)
         return metrics
@@ -769,7 +795,13 @@ def run(model_cfg, cfg: PretrainConfig, build=HybridCED):
 
 
 def _run(model_cfg, cfg: PretrainConfig, build=HybridCED):
-    trainer = Trainer(model_cfg, cfg, build)
+    opd = getattr(cfg, "opd", None)
+    if opd is not None and opd.enabled:
+        from ohara.opd.trainer import OPDTrainer  # on-policy distillation (docs/posttraining_research/opd_plan.md)
+
+        trainer = OPDTrainer(model_cfg, cfg, build)
+    else:
+        trainer = Trainer(model_cfg, cfg, build)
     error = None
     try:
         trainer.train()

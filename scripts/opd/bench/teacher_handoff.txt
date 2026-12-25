@@ -1,0 +1,141 @@
+TEACHER implementation handoff — 2026-11-08
+
+Owned files changed
+- scripts/opd/serve_teacher.sh: stock Qwen (VLLM_PLUGINS=''), pinned venv via uv,
+  V2 runner, scale-out, per-GPU CPU pinning, explicit prefix-cache toggle,
+  signal cleanup, defaults BATCHED=65536 SEQS=128 MEM_UTIL=.90 MAX_LEN=32768.
+  No import of the student plugin or its mutable checkout.
+- scripts/opd/bench/teacher_bench.py: reuse original utilities, stream/reservoir
+  sample prompt pools rather than retaining them all; skip malformed JSON lines.
+- scripts/opd/bench/teacher_port.py: both HTTP paths; teacher sampling comparison;
+  real pool/template/tokenizer checks; NaN opener mapping; EOS/think/Hermes probes;
+  repeat/shared-prefix tests; prefill and continuation throughput, response bytes,
+  p50/p95 latency, resume checkpoints and independent per-server failure records.
+- scripts/opd/bench/teacher_driver.sh, teacher_validate.sh: GPU-allocation clients.
+- prime-rl/scripts/ohara/teacher_servers.sbatch: four independent TP=1 servers,
+  healthy URL list, node cleanup if any child exits. Frozen OHARA_CODE required.
+- prime-rl/tests/ohara/teacher_protocol_test.py: causal row offset, explicit legacy
+  token-ID gathering, matrix row-count validation. No orchestrator source edits.
+- ohara/opd/teacher.py was read/reused unchanged: normal Thinking-2507 alignment
+  already builds the correct teacher context and masks its generated opener.
+
+Correctness
+18 teacher-sampled continuations on real math/code/chat_if/stem/tools prompts,
+14,351 sampled tokens; 1 naturally sampled Hermes <tool_call> / </tool_call> pair.
+All teacher renders matched the actual Thinking-2507 tokenizer chat template.
+Both paths exactly matched each other (max absolute difference 0), including
+special-token probes; repeat and shared-prefix scores also matched exactly.
+The student opener IDs [151667,198] are present in the teacher context and NaN
+in the reference client's assigned targets. These two positions must have zero
+reference-KL weights, not a fabricated teacher probability.
+Sampling-vs-prefill absolute error: mean .0191, median .0001, p99 .2323, max 1.0017
+nats. Off-by-one control: mean .4941, p99 4.3156, max 13.9085. Alignment is correct;
+stock BF16 decode and prefill are not numerically identical. The exact kernel
+source of this drift and VLLM_BATCH_INVARIANT=1 were not tested; do not claim
+bit-exact reproduction of sampling probabilities. No model/tokenizer change
+was made to hide this drift.
+
+Orchestrator owner action (clients.py prefill_logprobs / score_ohara)
+Prefer /inference/v1/generate with max_tokens=1, detokenize=false,
+prompt_logprob_token_ids=[[ids[t]] for t in range(offset,len(ids))],
+prompt_logprob_start=offset-1. offset is the actual teacher prompt length,
+including its prefilled <think>\n, before completion[2:]. Request model='teacher'.
+The response is base64 .npy float32 [len(ids)-offset,1]; decode np.load with
+allow_pickle=False and validate exact shape + finite scores. Return
+[0.0]*offset + matrix[:,0].tolist() to preserve the current full-length client
+contract, or extend score() with an explicit offset and map only scored rows.
+Candidate row i scores input token ids[offset+i], using causal row offset+i-1.
+Legacy prompt_logprobs[i] scores input token ids[i]; index 0 is None. Gather by
+that actual token ID (JSON keys are strings); do not rely on dict insertion
+order. Stock 0.33 currently inserts the actual token first, so the existing
+flattener was not observed to mis-score these requests; ID lookup is hardening.
+Use the teacher's own tokenizer template on raw pool messages (no reasoning:
+line). Do not pass the student's rendered prompt to the teacher. Existing
+raw-message metadata in the harness and teacher_input are the right inputs.
+No source changes made under src/prime_rl/orchestrator/ (separate ownership).
+
+Benchmark method and limits
+4 independent stock BF16 engines/node, one GB300 per engine, TP=1. Text-token
+sequences sampled from real prompt corpora, 64 varied sequences per profile.
+Conc 1/8/32/128 per server. Each sweep point submits work for >=15 s, then drains
+all in-flight requests and divides all completed tokens by actual elapsed wall
+time; there is no completion-window boundary bias. A separate baseline run uses
+45 s, conc 8/32, and includes 8192 prompt + 1024 continuation. Warm requests are
+excluded. Generation of 1 extra token is excluded from numerator. HTTP response
+read/serialization is measured; throughput workers do not parse each scored
+response, so orchestrator JSON/numpy parsing can add overhead. Four client CPU
+cores are shared per node. Short-sequence high-concurrency results vary with
+frontend admission/batching; inspect the sustained confirmation too.
+Sizing input: 40-44 student GPUs * 15-18k generated tok/s = 600-792k continuation
+tok/s. Use continuation_tps, not total_tps. Required GPUs = ceil(student rate /
+teacher continuation_tps), then add headroom and round to four-GPU nodes.
+Mixed workloads require request/token-length-weighted service demand; long
+prompt/short continuation work cannot be sized using the 1k+8k profile alone.
+FP8 was not downloaded or benchmarked: no demonstrated gain cleared the user's
+"download only if clearly better" gate. BF16 throughput is measured; do not
+claim an FP8 speedup or accuracy result.
+
+Validation and launch
+13 local tests pass: existing tests/test_opd_pack_teacher.py (10), new protocol
+file (3). Run the latter from the ohara env with OHARA_CODE=<ohara> uv run pytest
+--confcutdir=<prime-rl>/tests/ohara <prime-rl>/tests/ohara/teacher_protocol_test.py.
+The confcutdir avoids unrelated prime-rl conftest dependencies in the ohara env.
+New benchmark Python passes ruff; shell scripts pass bash -n.
+Example: sbatch -w worker-11 --export=ALL,OHARA_CODE=/frozen/ohara,URLS=/shared/teacher-11.urls
+<prime-rl>/scripts/ohara/teacher_servers.sbatch
+Use per-node URL files; combine them only after all expected health checks.
+No commits/stash/reset in ohara; no push/remote/GitHub operations in prime-rl.
+No secrets read or printed; no Python on login-1; only worker-11/12 allocated.
+
+Incidents
+1. Initial 4949/4950 were resubmitted as 4954/4955 to put CPU clients inside the
+   GPU allocation; worker-11 release took a few minutes. Avoid late job redesign.
+2. 4955 stopped on warm-request ServerDisconnectedError after medium c128.
+   No OOM/model traceback/Slurm cancellation; likely stale idle HTTP keepalive.
+   Mitigation: TCPConnector keepalive_timeout=2 (<Uvicorn 5s), per-server error
+   isolation, checkpoint/resume; 4974 completed the remaining worker-12 sweep.
+3. Replacing a running NFS shell script caused 4954 to fail with Stale file
+   handle before correctness ran. This was our mistake. 4980 restarted from a
+   new immutable teacher-1108-v2 snapshot. Never overwrite active snapshots.
+4. Initial local prime test collection hit unrelated root conftest without the
+   prime_rl package; fixed with --confcutdir for these standalone contract tests.
+
+Artifacts
+Cluster: /data/users/shubham/ohara-ar/opd/teacher/{correctness.json,worker-11/throughput.json,
+worker-12/throughput.json,validate{0,1,2,3}.json}; logs alongside each result.
+Local copies + combined results: /mnt/HC_Volume_106662354/home/joey/scratch/primerl_port/teacher/.
+Jobs: final sweep 4980 worker-11; resumed sweep 4974 worker-12; confirmation 4981 worker-12.
+
+Final measured results (scored continuation tok/s per GPU; sustained 45s + drain)
+Prompt / continuation | candidate c8 | candidate c32 | legacy c32
+128 / 1024           | 80,028       | 139,480       | 73,344
+1024 / 8192          | 115,225      | 116,917       | 103,954
+8192 / 16384         | 61,248       | 60,964        | 55,158
+8192 / 1024          | 15,129       | 15,381        | 12,599
+208 total valid throughput points: 192 sweep + 16 sustained; zero missing/error
+records. Baseline total prefill tok/s at c32 respectively: 156,915; 131,532;
+91,445; 138,425. Candidate path skips prompt output rows but still runs the
+whole prefix through the transformer; prompt compute is included.
+
+Sizing at 600-792k student continuation tok/s, using candidate c32:
+128+1024: 5-6 GPUs bare; 6-7 with 20% headroom; round up to 8 for nodes.
+1024+8192: 6-7 bare; 7-9 with headroom; round up to 8-12 for nodes.
+8192+16384: 10-13 bare; 12-16 with headroom; provision 16 (4 nodes).
+8192+1024: 40-52 bare; 47-62 with headroom; round up to 48-64 for nodes.
+Thus 16 teacher GPUs covers the measured long-output profiles; it does not
+cover a stream dominated by long prompts and short outputs. Measure actual
+student length mix before fixing the final partition of cluster nodes.
+
+Final flags: TP=1, max-model-len=32768, max-num-batched-tokens=65536,
+max-num-seqs=128, gpu-memory-utilization=.90, no-enable-prefix-caching,
+max-logprobs=1, generation-config=vllm, enable-scale-out; V2 runner enabled.
+Per-server request concurrency 8-32; use 32 when short sequences dominate.
+No candidate throughput gain from 128k over 64k: 8k+16k c32 was 60.5k vs61.3k.
+32k batch scored 59.2k at that point; cache-on64k scored60.5k. Memory .80/.95
+and seq32/256 did not improve long-sequence throughput materially. c128
+long-sequence latency grows substantially without more throughput; exact p95
+values are in all_results.json.
+
+Incident 5: html_preview could not start because host AppArmor blocks the T3
+browser sandbox. html_render succeeded and displayed the interactive result;
+visual browser validation remains unavailable. No host policy was changed.

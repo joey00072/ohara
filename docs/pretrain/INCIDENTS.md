@@ -22,6 +22,603 @@ https://wandb.ai/joey00072/ohara-pretrain/runs/stage1-d28-20261104-1559. Supervi
 | O13 | RESOLVED 22:50:11: the mid1 supervisor was restarted by the coordinator (pid 5011) and adopted jobs 4266/4267 without duplicates (S15 / I71). | done |
 | O8 | W&B run `stage1-d28-72g` lacks val/* at steps 500/1000/1500: the I32 import kept one record per step and dropped the separately logged validation records (charts show bars until there are 2+ live points). At the next restart, with the trainer stopped, run `scripts/launch/wandb_import.py --run-id stage1-d28-72g --from-step 0 --to-step 1719 --only-prefix val/` (now merges same-step records). | coordinator |
 
+## Conv x RoPE ablation (Inkling 2 short convs / Canon layers, Nov 14)
+
+Work dir `/data/users/shubham/ohara-conv` (code copy, venv, `data/scaling_climbmix`, `logs/`, `results/conv`).
+Numbered C1, C2, ...
+
+### C5. The cluster venv's editable install always imports the shared code tree (found by the trainer agent)
+- **What:** `venv-pretrain` has an editable install mapping `ohara` to `/data/users/shubham/ohara-conv/code`. A run
+  launched from another copy of the repo (e.g. `code-trainer`) silently imports the shared tree's `ohara` package.
+  The trainer agent's first baseline/profile ran that way (measured HEAD + edits, still valid as "before" numbers).
+- **Fix:** `scripts/ladder/run.sbatch` puts its own tree first on `PYTHONPATH`. Every other launcher must do the
+  same (or run from `code/`). The scaling sweeps (`early`, `iso`) run from `code/`, so they are unaffected.
+- **Open:** set `PYTHONPATH=$PWD` in `scripts/cluster/env_pretrain.sh` or reinstall the package non-editable per tree.
+
+### C4. KDA runs look hung for ~10 min at startup (08:34-08:45)
+- **What:** three `kda_nope` tasks of array 5566 on worker-4 printed nothing after the torch.compile warnings for
+  ~10 min; the first logged 10 steps of an earlier KDA run took 55 s.
+- **Cause:** startup, not a hang: compile plus fla's `chunk_kda` Triton autotuning, three tasks per node with
+  per-task (cold) Triton caches.
+- **Rule:** allow ~10-15 min before treating a KDA run with no `iter` lines as stuck; warm a shared Triton cache
+  for fla kernels if startup time matters.
+
+### C3. GPU smoke job failed on 3 unrelated tests and blocked the array (05:13)
+- **What:** smoke job 5395 ran the full `test_document_mask.py` + `test_hybrid_kernels.py` suites (18.6 min) and
+  failed `test_sparse_triton_documents[14-1-False/True]` and `test_graphed_blocks_documents_match_compiled_blocks`;
+  the `afterok` array 5396 became DependencyNeverSatisfied. The conv tests themselves passed on GB300.
+- **Fix:** cancelled 5396, launched the array directly (5397); all 60 runs completed.
+- **Open:** the 3 failures do not touch `short_conv` (kernel-level / CUDA-graph paths); check them against a clean
+  checkout of the working tree's kernel changes. Next time, smoke only the new tests plus a 30-step run.
+
+### C2. A100 ablation box fails SSH host-key verification (04:33)
+- **What:** `ssh root@86.38.238.133` refused: the ED25519 host key changed (new fingerprint
+  `SHA256:51akaxLM5FDaawNStxPcfC6g9p5JGBwHIWuEtjxDhKo`); the box may have been re-provisioned.
+- **Resolution:** not bypassed. The ablation ran on GB300 instead (user's choice).
+- **Open:** the user should confirm the key change before anyone replaces the `known_hosts` entry.
+
+### C1. GB300 ohara workspace deleted again (found 04:31)
+- **What:** `/data/users/shubham/ohara-ar` no longer exists; `/data/users/shubham/ohara_cleanup.sbatch` and
+  `ohara-cleanup-5158.out` sit next to where it was. No tokenized scaling corpus or venv survived.
+- **Fix:** fresh workspace `ohara-conv`: working-tree copy (`git ls-files -co`, no `ref/`), venv from
+  `scripts/cluster/setup_pretrain_env.sh` with `OHARA_AR` pointed at it, and ClimbMix shards 0-49 + 6542
+  tokenized in parallel (gpt-neo) by `ohara-conv/fast_prep.py`, all in sbatch job 5394 (worker-4).
+
+## OPD build (on-policy distillation, Nov 8)
+
+Branch `opd`; plan in docs/posttraining_research/opd_plan.md. Work dir `$OHARA_AR/opd` (logs, jobs, prompts, smoke).
+Numbered O-D1, O-D2, ... (O1-O13 are the open-items table).
+
+### O-D34. OPD under-stepped: LR 1e-6 gave per-step updates ~43× smaller than SFT-2 (diagnosed Nov 9, ~06:00 UTC)
+- **What:** the user flagged "OPD should work fast". After ~160 steps (~165k samples) the eval mean was flat (56.8 → 56.6-57.5)
+  and reverse KL had plateaued at ~0.55-0.65. Three parallel checks:
+  1. **Teacher context:** clean. Current vs native-template teacher KL is identical (0.6555 over 728k tokens). Dropping
+     the empty system turn (only in `long`, 192/1,892) changes nothing. Boundary tokens are scored. The teacher's own-sample
+     NLL is 0.405. Side note: 12/33 `long` student completions omit `<think>`.
+  2. **Step size, ROOT CAUSE:** constant AdamW **1e-6**, no warmup. Sampled expert per-step update RMS is **4.2e-7, vs the
+     SFT-2 Muon peak of 1.8e-5 (43× smaller)**. Transformer weights moved only 1.27e-4 relative over 160 steps.
+  3. **Loss:** clean. Advantage = clamp(teacher − student, ±5) pushes log πS up; global per-token normalization undoes FSDP
+     averaging; masking includes think + answer + `</think>`/eos. Reverse KL falls but plateaus.
+- **Fix (coordinator):** **v7** = LR **1e-5**, 5-step linear warmup, fresh AdamW, weights-only resume from v6a
+  `weights/step_170`. New `OPD_RESUME_RESTART_SCHEDULE=1` makes the warmup start at the resume point instead of being
+  fast-forwarded. Everything else is as v6a (medium length cost 0.075, aot2, bundles, delete-before-write, local export).
+  Job **5148** (`runs/opd1-v7`, W&B `opd1-primerl-v7`), eval watcher **5149** (`--full-steps 190` for an early full round).
+- **Fallback to 5e-6** on 2 consecutive steps of: mismatch > 0.01, IcePop > 1%, entropy < 0.8 × 0.70, grad_norm > 5×
+  median, or loops > 1% (guard: `~/scratch/opd/v7_guard.sh`).
+- **Success:** overall reverse KL < 0.45 within ~20 steps; trimmed evals at +10/+20 ≥ step 150.
+
+### O-D33 (run note). v6a: medium length cost enabled at coef 0.075 (coordinator option C), resumed from v5f step_150 (Nov 9, ~05:22 UTC)
+- **Why (C):** at step 120, truncation was up on AIME, MATH and GPQA (+10.4 / +3.6 / +8.8 points); AIME paired acc|finished
+  improved (z +2.06); GPQA paired acc|finished regressed (z −1.46). The literal per-task rule didn't fire. Math and code
+  are the user's priority, so the cost starts gentle.
+- **Launch:** **5142** (`runs/opd1-v6a`, W&B `opd1-primerl-v6a`), eval watcher **5144** (same suite `11f78d68`; history
+  copied; v5f `weights/step_{130,140,150}` pending; v5f's step_160 removed to avoid a name clash). Settings:
+  - `OPD_EFFORT_LENGTH_COST=1`, medium budget 4096, coef 0.075, low disabled (budget 1e6);
+  - delete-before-write full checkpoints; venv **aot2** (both roles); `OPD_LOCAL_EXPORT=1`;
+  - per-effort metrics; 1108e + teacher-v bundles.
+
+  Stage dry run on aot2 passed for both roles; harvest_live collected 0 new files (converged).
+- **Rules (vs v5f step_150 as the reference full round, evaluated at the next 2 full rounds after step +5):**
+  - escalate to 0.15 if AIME paired z ≥ 0 AND (GPQA truncation still rising OR medium excess share down < 10% relative);
+  - back off to 0 if AIME paired z ≤ −1 OR MATH-500 paired z < 0;
+  - medium reverse KL > 0.65 caps it at 0.075.
+
+  Pre-enable baseline in O-D32.
+
+### O-D32 (run note). `pre_enable` per-effort baseline for the medium length cost (v5f steps 136-145, Nov 9)
+Exact from traces over 20,480 samples. Reverse KL comes from a teacher re-score of 300 samples per effort on worker-14
+GPU 3, built with the run's own teacher-input projection. Validation: overall reverse KL 0.5603 vs logged 0.5609.
+
+| Effort | N | Reverse KL [95% CI] | Truncated | Think mean / p50 / p90 | Over budget | Excess share |
+|---|---:|---:|---:|---:|---:|---:|
+| Low (1536) | 5,089 | 0.654 [0.628, 0.682] | 0.24% | 1,166 / 758 / 2,708 | 24.6% | 34.7% |
+| Medium (4096) | 12,279 | 0.550 [0.532, 0.568] | 8.84% | 3,481 / 1,137 / 13,669 | 26.4% | 50.6% |
+| High | 3,112 | 0.541 [0.525, 0.559] | 14.1% | 4,367 / 1,310 / 16,383 | — | — |
+
+Post-enable rule (coordinator): compare from step +5 after the restart. If medium reverse KL exceeds **0.65** (baseline
+0.55 + 0.1), halve the coefficient to 0.075 at the next restart. Expect the medium over-budget share (26%) and excess share
+(51%) to decline gradually; check low and high p50 for leakage. Data: `~/scratch/primerl_port/effort_baseline/`.
+
+### O-D31. Eval watcher skipped step 80: trainer pruning outran the eval backlog (v5f, ~04:10 UTC Nov 9)
+- **What:** the trainer keeps only the last 3 weights checkpoints. While the new watcher (5140) was doing the step-0 baseline
+  and the full step-70 backfill, the trainer pruned `weights/step_70` and `step_80`. Step 80 was silently skipped (70 → 90).
+- **Fix:** step 80 was recovered from the v5e hardlink and pinned, along with the current weights, into
+  `eval/pending/`. A watcher change is in progress: each new `weights/step_N` is hardlinked into `eval/pending` and
+  evaluated only from there, then unlinked; at most 3 pending, dropping only the oldest trimmed rounds (never full
+  ones). It ships via a watcher-only restart.
+
+### O-D30. Full checkpoints switch to delete-before-write; manual procedure for v5f step 150 (coordinator, Nov 9)
+- **Why:** with `/data` at 96-98%, each full save (267 GB) held two full checkpoints during verify-then-delete and peaked
+  at 98% (250 GB free at step 120). The 1.5× guard would have skipped step 150.
+- **Decision:**
+  - weights-only checkpoints (every 10, keep 3) are the fallback resume point (Adam reset is acceptable at LR 1e-6);
+  - full saves go delete-old → write `.tmp` → verify → rename, only when a verified weights checkpoint ≥ the previous
+    full step exists;
+  - `progress.pt` is copied aside first;
+  - the guard is 1.2× measured after the deletion.
+  
+  Code with a weights-only resume path is in progress (Codex child) for the next restart.
+- **Interim (no restart before step 150):** `~/scratch/opd/pre150_manual.sh` waits for trainer step ≥ 147 and a verified
+  `weights/step_140` (index, all 47 shards, config, no `.tmp`). It then copies `checkpoints/step_120/orchestrator/progress.pt` to
+  `checkpoints/fallback/step_120/` and deletes `checkpoints/step_120`, so the step-150 save proceeds under the existing
+  guard. It aborts without deleting if step_140 isn't verified.
+
+### O-D29. v5e failed to start twice: non-strict teacher-v copies are mutated at runtime (02:31 / 02:34 UTC Nov 9)
+- **5127:** during v5d, FlashInfer's TRT-LLM fused-MoE export recreated a directory symlink inside the writable
+  node-local teacher-v copy. On restart, `bundle.py verify --sidecars --local-extra` raised `non-regular file` before its
+  skip-unlisted filter (`Path.is_dir()` follows links). The teacher on worker-0 exited 1, srun cancelled the job.
+  **Fix:** `local_extra` also skips unlisted symlinks (bundle.py c485f01a, plus a test).
+- **5129:** the same runtime code had replaced a bundle-materialized directory with a symlink, giving a MANIFEST
+  inventory mismatch. **Fix:** in non-strict mode the per-GPU copy is a cache. If its MANIFEST differs or verify fails,
+  it is discarded and re-staged from the verified node seed (stage.sh 1934ed42). Strict mode still fails closed.
+  Simulated locally with the real stage.sh and bundle.py.
+- **Cost:** two launch cycles, ~10 min. v5d step_60 (the resume point) was never touched. v5e = **5130**.
+- **Process (coordinator):** before any restart that changes staging tools or bundles, run a stage-only dry run.
+
+**OPD restart procedure** (in order):
+1. Disk: `df /data` (alert ≥ 90%); confirm the resume checkpoint is complete (`.metadata` + all distcp + `progress.pt`).
+2. Validate configs locally: trainer `cli(TrainerConfig)` with the exact extra args; orchestrator `model_validate` with
+   `environments/ohara_opd` on the path.
+3. If staging tools or bundles changed: `srun --overlap --jobid <live> -w <engine node>` and `-w <teacher node>`
+   `bash <snapshot>/scripts/opd/precompiled/stage_dryrun.sh <role> <bundle> <pin>`. It clones the live node-local copies
+   into scratch and stages each GPU with the NEW stage.sh. Every GPU must say OK.
+4. If the live job has bundles: `harvest_live.sh <bundle> <role>` on those nodes.
+5. `scancel`, wait for COMPLETING to clear, launch from fresh snapshots; eval watcher with `CHECKPOINT_FORMAT=hf`.
+6. **Cross-run cleanup (O-D35):** delete-before-write only rotates within one run dir. As soon as the new run's first
+   full checkpoint verifies, delete the previous run's full checkpoint (copy its `orchestrator/progress.pt` to
+   `checkpoints/fallback/` first). Delete old runs' weights dirs once they're logged in the active watcher's state and no
+   live `eval/pending` link remains (check link counts).
+
+### O-D38 (run note). v8b: USER DIRECTIVES — train only at the highest thinking budget, 32k decode, no length costs (Nov 9, ~08:03 UTC)
+- **Directives (relayed by the coordinator):** "only train on highest thinking budget", then "train at a 32k decode
+  length". v8 (5152) was minutes old and was cancelled.
+- **v8b = job 5154** (`runs/opd1-v8b`, W&B `opd1-primerl-v8b`), SFT-2 init:
+  - **effort mix 100% `reasoning: high`** (`OPD_EFFORT_WEIGHTS=0,0,1`; new env knob in the taskset);
+  - **max completion 32,768** for every pool (`OPD_MAX_GEN`);
+  - packing/trainer `seq_len` **65,536** (`OPD_SEQ_LEN`; prompts ≤ 16k + 32k gen);
+  - student and teacher `max_model_len` **65,536** (`OPD_ENGINE_MAX_LEN`);
+  - **all length costs off** (effort and pool budgets dropped);
+  - LR 5e-6, 5-step warmup, fresh AdamW, clip 1.0, AC full, offload off;
+  - trainer Triton fix on; bundles, aot2, delete-before-write, 2,304 in flight, guard (fallback 3e-6).
+
+  All configs validated through `runtime_config` / `cli()`.
+- **Evals:** watcher **5155**, fresh suite at **reasoning high**: math/code/GPQA/MMLU-Pro 32,768 tokens, IFEval/BFCL 16,384
+  (`OPD_EVAL_EFFORT/LONG_CAP/SHORT_CAP`). SFT-2 baseline recomputed under it; full every 30, trimmed every 10; 4 GPUs.
+- **Watch:** first-step peak trainer memory (97 GiB at 32k; offload back on if it OOMs); step time; completion mean/p90;
+  truncation at 32k (tell the coordinator if > 20%); `wait_for_batch` vs `wait_for_policy`.
+- v8's weights were deleted (superseded). v7 `checkpoints/step_180` stays until v8b's first full checkpoint verifies.
+
+### O-D37 (run note). v8: clean restart from SFT-2 at LR 5e-6 with per-effort + per-pool length control (Nov 9, ~08:00 UTC)
+- **Why (coordinator decision b′):** v7b's base (`weights/step_180`) carried ~170 steps of verbosity creep (+4-6% eval think
+  length per 10 steps on EVERY task, including BFCL 459 → 836 and IFEval 1.24k → 1.68k by step 170) plus the 1e-5 jump
+  (step 180: BFCL 1,248, HE+ truncation 10.4%, AIME 78%). Nothing earlier than v7 step 180 was left on disk. Short-task
+  creep sits far below any effort budget, so the teacher's verbosity was being distilled into everything.
+- **v8 = job 5152** (`runs/opd1-v8`, W&B `opd1-primerl-v8`):
+  - SFT-2 init, fresh AdamW, **LR 5e-6, 5-step linear warmup**, clip 1.0;
+  - **length cost:** medium 4096 / coef 0.15; low 1536 / 0.075; high 12288 / 0.05. NEW per-pool budgets (effective =
+    min(effort, pool)): `tools` 768, `chat_if` 2048, `long` 4096;
+  - trainer Triton fix on (`OPD_TRAINER_LOCAL_TRITON=1 OHARA_TRITON_NO_SPECIALIZE=1`);
+  - the rest as v7b.
+- **Evals:** watcher **5153** (queued after v7b's 5151, which scores v7b step 200 as a reference). Same suite, only the step-0
+  baseline carried over; full rounds at 20/40/60 plus every 30, trimmed every 10. Guard on 0-60.
+- **Success at step 40:** reverse KL ≤ 0.55, BFCL/IFEval/HE+ eval think means ≤ step-0 + 10%, mean score ≥ step 0.
+- After v8's first full checkpoint (step 30) verifies, delete v7 `checkpoints/step_180` (cross-run rule, O-D35).
+
+### O-D36. LR 1e-5 collapsed entropy and caused repetition loops; fell back to 5e-6 (v7 steps 190-191, ~07:18 UTC Nov 9)
+- **What:** at LR 1e-5 (O-D34) reverse KL fell (0.94 → 0.41 by step 191), but the fallback guard fired on 2 consecutive
+  steps:
+  - step 190: mismatch 0.0171, entropy 0.554 (< 0.56), loops 0.9%;
+  - step 191: entropy 0.476, loops 3.6%.
+
+  Pre-clip grad_norm had risen 0.94 → 1.32 over steps 178-185, with clipping binding every step. The policy was
+  sharpening and degenerating, not distilling.
+- **Fallback:** **v7b** = LR **5e-6**, 5-step warmup, fresh AdamW, weights-only resume from v7 `weights/step_180`
+  (pre-collapse: mismatch 0.004, entropy ~0.72). Not from the full DCP step_180, whose scheduler state would restore the
+  1e-5 base LR. Job **5150** (`runs/opd1-v7b`), eval **5151** (`--full-steps 200`). Guard re-armed
+  (`~/scratch/opd/v7b_guard.sh`). If 5e-6 also degrades: 3e-6.
+- **Guard bug found on the way:** v1 never read grad_norm/entropy (separate record lines). v2 merges keys per step, and v7b's
+  reads the whole metrics file, so the grad-norm median has full history.
+
+### O-D35. `/data` reached 99% (144 GB free) again: a cross-run full checkpoint outlived its role (06:50 UTC Nov 9)
+- **What:** v7's first full checkpoint (`step_180`, 267 GB) landed while v5f `checkpoints/step_150` (v6a's resume source,
+  267 GB) and v5f/v6a weights dirs (5 × 45 GB) were still on disk. Delete-before-write works per run dir; nothing cleaned
+  the previous runs. No ENOSPC this time; steps 190-210's weights saves would have filled the disk.
+- **Fix:** verified v7 step_180, deleted v5f step_150 (progress.pt kept in `fallback/step_150`) plus the evaluated v5f/v6a
+  weights and dead watchers' pending links. Result: **94%, 677 GB free**. Added step 6 to the restart procedure.
+
+### O-D28. My OPD checkpoints filled the shared `/data` NFS (10T) to 100%: 02:01-02:04 UTC Nov 9, cluster-wide
+- **What:** v5c (5112) wrote its step-60 full DCP checkpoint to `/data/users/shubham/ohara-ar/opd/primerl/runs/opd1-v5c/`.
+  Each checkpoint is **267 GB** (fp32 master + AdamW moments, 23.85B params). On the disk at the time:
+  - v5 step_20 and step_40 (534 GB);
+  - v5b step_50 (267 GB);
+  - pretrain/SFT runs (~2.1 TB).
+
+  `/data` (`10.42.69.1:/data`, shared by all users) reached **100% at ~02:01:40 UTC**. From then on every write on the
+  mount failed with `OSError [Errno 122] Disk quota exceeded`. **Any user's job writing to `/data` between ~02:01 and
+  ~02:04 UTC may have failed.** In 5112, a teacher's `supervise.py` died on a log print, the launcher's kill-on-bad-exit
+  SIGTERMed the job (exit 143, 02:02:18), and step_60 was left partial (242 GB, corrupt). `sacct` was down too (its
+  accounting DB was unreachable). Lost: v5c steps 51-59 and the step-60 eval.
+- **Containment (~02:03-02:04):** deleted my superseded v5 step_20/step_40 and the corrupt v5c step_60 partial (~776 GB).
+  `/data` went to 94%, 709 GB free. Kept v5b step_50, the only valid checkpoint.
+- **Relaunch:** **5120** (`runs/opd1-v5d`, W&B `opd1-primerl-v5d`, eval 5121), resumed from v5b step_50, with
+  `keep_last=2`. Settings: 1108e students (unbundled), teacher-v teachers, offload off. An interim external pruner
+  (`~/scratch/opd/ckpt_pruner.sh`) keeps only the newest verified full checkpoint (≥10 min old, a later step logged)
+  and then deletes v5b step_50. A df watchdog alerts at ≥90%.
+- **Policy (coordinator, in progress, Codex child):**
+  - weights-only bf16 HF checkpoints (~48 GB) every 10 steps, keep 3;
+  - full checkpoint every 30, keep 1, verified before the previous one is deleted;
+  - atomic `.tmp` → rename;
+  - pre-save free-space guard (skip the save if free < 1.5 × size).
+
+  Node-local NVMe (6.5 TB `/tmp` per node) is not a fit for full checkpoints: Slurm wipes `/tmp` at job end, and DCP
+  shards span 4 nodes. Other users were not contacted; the coordinator is checking with the user first.
+
+### O-D27. Engines at ~10% utilization: the orchestrator main loop scores episodes serially (5089, 01:15 UTC Nov 9)
+- **What:**
+  - v5b (batch 2048, 128 per engine) filled batches at only ~10 samples/s (~165-200 s per step);
+  - the trainer (fwd/bwd 42-68 s) waited 58-119 s per step;
+  - the dispatcher counted ~1,160 in flight against cap 4,572, but the engines ran only ~240 requests in total (6-13 per
+    engine, KV usage 0.1%).
+- **Cause:** `Orchestrator.main_loop` awaits each finished episode in turn through `monitors.log` → `train_sink.add` →
+  teacher `score_candidates` (~80 ms) → `rollout_stats`. Throughput ≈ 1/latency, and finished episodes queue in
+  `dispatcher.out_q` while still counted as in flight. The same cap explains v5's ~600 in flight.
+- **Fix (in progress, Codex xhigh child):** bounded concurrent scoring and logging, plus a serialized sink consumer,
+  keeping the failure/cancel/per-group-order semantics. Goes in at the next restart. Offload stays on: the trainer is
+  not the critical path yet.
+- **Also:** my step watchers grepped `SUCCESS Step` on ANSI-colored logs (`SUCCESS` and `Step` are separated by escape
+  codes), so they never fired for v5b. Grep after stripping ANSI, or match `Step [0-9]+ \|`.
+
+### O-D26. Two of my own bugs at the v5b restart: orchestrator `ckpt.keep_last`, and a non-strict stage.sh glob (Nov 9, 00:45)
+- **5087 died at startup:** I added `keep_last = 3` to `configs/ohara/orchestrator.toml`, but only the trainer's
+  `CheckpointConfig` has it. `OrchestratorConfig` rejected the extra input (pydantic extra_forbidden). My local check
+  had loaded the TOML without validating the model. **Fix:** removed it (orchestrator checkpoints are just
+  `progress.pt`), and both configs are now validated locally with `model_validate` before launch. Relaunched as
+  **5089** with the same settings. Cost: ~4 min.
+- **1108d1 non-strict validation 5085 (vLLM agent) crashed on its first Triton miss** with `PermissionError` on
+  `<staged>/student/triton/<key>`. My stage.sh (2e52d9ac) looped `for c in $caches` unquoted with `caches='*'`; bash
+  expanded `*` to CWD filenames, so the "every dir writable" branch never ran. **Fix:** the glob-free function
+  `opd_sidecar_dirs` (stage.sh 841869c0), plus a test that runs it from a CWD with decoy files.
+
+### O-D25. Eval watcher 5084 died: a side-benchmark took GPU memory during the step-20 eval (00:28 UTC Nov 9)
+- **What:** the step-20 round's vLLM server on worker-14 GPU 0 ran out of memory at startup: "Process 3976103 has 79.14
+  GiB". That was most likely the Quack-config child benchmarking inside the eval allocation; GPU 1 also showed a
+  negative CUDA-graph pool. The watcher then crashed with `IndexError` in its own error path: `servers.stop()` cleared
+  `procs` before the return code was read. The step-20 eval was lost, and nobody noticed for about 15 min.
+- **Fix:**
+  - `watch.py` reads the return code first, and retries a round once (after 60 s) when a server fails to start;
+  - `primerl.sbatch` takes `EVAL_EVERY` and `EVAL_GPUS`;
+  - the eval watcher now uses **GPUs 0-2 only** (`EVAL_GPUS=3`), and GPU 3 of worker-14 is reserved for side work;
+  - both children are restricted to `CUDA_VISIBLE_DEVICES=3`.
+
+### O-D24. v5b: resume at batch 2048, truncated prefixes train, ckpt/eval every 10 (00:43 UTC Nov 9)
+- **Why:**
+  - v5 ran only ~520-640 in flight (a dispatch gate at batch 512), so the engines sat at about a quarter of capacity;
+  - truncation rose to 7.4% (code 17.5%, math 11.6%), and masking it dropped exactly the long hard samples;
+  - effort separation held (low p50 ~700, flat), so there is no effort intervention yet.
+- **Launch:** **5087** (`runs/opd1-v5b`, W&B `opd1-primerl-v5b`), resumed from `opd1-v5/checkpoints/step_40` (weights,
+  optimizer, progress; the trainer broadcasts the loaded weights at startup). Settings:
+  - `OPD_BATCH_SIZE=2048`, `STUDENT_SEQS=128`;
+  - `OPD_TRAIN_TRUNCATED=1` (16k cap kept);
+  - ckpt `interval=10`, `keep_last=3`;
+  - `max_staleness` 24 (ceiling);
+  - 1108d with `BUNDLE=none` (no 1108d1 PASS yet).
+
+  Eval watcher **5088**: every 10 steps, GPUs 0-2. Snapshots: ohara `1109-004316`, prime-rl `1109-004323`.
+
+### O-D23. Trainer 100x slow: Quack GEMM autotuning re-ran for every new unpadded row length (root cause of O-D16/O-D21)
+- **Root cause (profiler child, worker-14 within eval jobs 5076/5080):** `ohara/kernels/moe.py` uses Quack grouped GEMMs on
+  GB300 with autotuning on by default. Quack keys its tuning cache on exact shapes (total tokens, routed-token counts).
+  Unpadded OPD rows bring new lengths on every micro-batch, and each miss benchmarks hundreds of configs. One production
+  MoE layer at 32,693 tokens took **263 s cold vs 8.2 ms cached** (22,555 candidate-kernel launches in the profile).
+  That explains GPUs at 100% util and full power (benchmarking), and why ranks idle in NCCL while others tune.
+  `compile=None` does not disable eager kernel tuners. Attention is fine: document-masked F/G/S/P run the Triton window
+  and union kernels in 7-68 ms per layer at 32k, with no SDPA MATH fallback. The bench missed this because it used one
+  fixed shape (tuned once). O-D16's memory-pressure diagnosis was wrong.
+- **Fix:**
+  - `OHARA_QUACK_AUTOTUNE=0` passes `tuned=False` to every Quack GEMM (default configs; outside OPD the default stays
+    tuned);
+  - the fork's `launch_role.sh` defaults it to 0 for the trainer role.
+
+  GPU parity holds (4 cases, max grad error/ref ≤ 0.0115). A full 4-GPU FSDP trainer on the real checkpoint, with
+  unpadded new lengths, AC full, the OPD head and activation offload, measured **9.9-12.7k tok/s/GPU**, vs 134.
+- **v4 (5079) before the restart:**
+  - step 1: mismatch_kl 0.0053, IcePop 0.32%, grad_norm 0.93, 0 stale drops;
+  - medium think p50/p90 196/606 at step 1, then 555/1,225 at step 2. The O-D22 fix works.
+- **Relaunch:** **5083** (`runs/opd1-v5`, W&B `opd1-primerl-v5`), eval watcher 5084, fresh from SFT-2. `STUDENT_SEQS=64`
+  (about 2.3k in flight) and `max_staleness=24`: with ~20 s trainer steps a 16k rollout spans 15-20 versions, and a
+  low cap would mask long-rollout prefixes (a length bias again). Snapshots: ohara `1108-235202`, prime-rl
+  `1108-235215`.
+
+### O-D22. Stale-drop length filter: 5075 trained only on the shortest rollouts (23:15-23:22 UTC Nov 8)
+- **What:** medium think p50/p90 by step was 39/167, 212/536, 163/427. 5032 (2,048 in flight) was at a p50 of about 1,072 by
+  step 3. The coordinator flagged a length-selection bias.
+- **Evidence:** with about 9.2k in flight (256 × 36), 512 per step and a 31-min trainer step, nearly every rollout finished
+  within one step. Batches took the first-finished traces in arrival order, i.e. the shortest. Long rollouts finished
+  later and aged past `max_staleness=2`: **4,675 finished traces were dropped in 6 min** (23:15-23:21), 9× a batch, with
+  0 cancellations. Shipped samples sat at the staleness cap (`in_queue/mean` 0, 1, 2). About 90% of inference was wasted,
+  and the updates pushed the policy toward short answers.
+- **Fix (coordinator-approved, no wait for the trainer fix):**
+  - in flight is 48 per engine (about 1.7k total);
+  - `TrainSink.process_batch` takes the oldest-dispatched first (`policy.start`, stable), not the first-finished;
+  - `max_staleness` is 4;
+  - new metric `staleness/dropped_completion_tokens` (distribution);
+  - the scoring-failure hardening is included.
+
+  Relaunched fresh from SFT-2 as **5079** (`runs/opd1-v4`, W&B `opd1-primerl-v4`), eval watcher 5080, on pin 1108d with
+  `BUNDLE=none` (1108d1 had not passed yet). 5075/5076 are cancelled, and its 3 biased steps are discarded.
+- **Gate (steps 1-3):** mismatch ≤ 0.01, IcePop < 1%, stale drops ≈ 0, shipped think p50 trending toward SFT-2's natural
+  length.
+
+### O-D21. Trainer at 134 tok/s/GPU is not memory pressure: O-D16's diagnosis was wrong (5075 step 1, 23:04 UTC Nov 8)
+- **What:** 5075 (AC full, LM-head chunk 2048, no pad) passed the gate:
+  - mismatch_kl 0.0046 (stem 0.0100);
+  - IcePop 0.32%;
+  - grad_norm 1.08;
+  - reverse KL 1.19.
+
+  Peak memory was **78.5 GiB** (it was 280), yet `time/forward_backward` was still **1080 s** for 2.3M tokens. That is
+  134 tok/s/GPU, about the same as 5046 without AC (855 s). A trainer step takes about 31 min. So O-D16's
+  memory-pressure diagnosis was wrong.
+- **Live evidence (worker-5, rank-0 node):** GPUs 0-2 are at 100% util and 800-1360 W, so they are compute-bound on GPU
+  kernels, not Python. GPU 3 is at 230 W (waiting in a collective). py-spy is impossible (`ptrace_scope=1`).
+- **Bench gap:** the 16.5k tok/s/GPU bench ran random tokens through the plain loss path, likely one document per row.
+  Real rows pack many documents and use the OPD loss head.
+- **Action:** a Codex child is profiling it (torch.profiler, truncated model, single- vs multi-doc rows, with and without
+  the OPD head) on worker-14 inside eval job 5076. Artifacts are in `~/scratch/primerl_port/trainer_slow/`. Restart with
+  the fix as soon as it is confirmed.
+
+### O-D20. O-D19 root cause: teacher-scoring connection reset (vLLM 5 s keep-alive), not a launcher SIGTERM or padding (5066, 22:19 UTC Nov 8)
+- **What:** 5066 logged "interrupted after 1m 36s" at 22:19:03. Its real traceback was printed only at 22:19:58, after
+  55 s of cleanup: `main_loop -> TrainSink.add -> OPDAlgorithm.score_ohara -> TeacherPool.score_candidates ->
+  prefill_candidate_logprobs` -> `openai.APIConnectionError` caused by `httpx.ReadError`. Scoring runs inline in the
+  main task, so no "component failed" line appears. The O-D19 SIGTERM theory was wrong; the launcher's signal line came
+  after the fatal error. The `pad_to_seq_len` theory is refuted too: packing starts only after 512 samples, and
+  overlength samples are truncated in both modes. 5059 and 5062 were stopped before their traceback printed (likely
+  the same cause, unproven).
+- **Why no traceback:** `start()`'s `finally` ran the full cleanup (budget up to 300 s) before the exception escaped to
+  `@clean_exit`. The "interrupted" warning did not name the exception.
+- **Likely trigger:** vLLM's `VLLM_HTTP_TIMEOUT_KEEP_ALIVE` defaults to 5 s. The scorer's pooled httpx connections idle past
+  that and get reused just as the server closes them, giving `ReadError`. Prime-rl's scoring client had no retries.
+- **Fix:** both serve scripts set `VLLM_HTTP_TIMEOUT_KEEP_ALIVE=600`. Fork changes:
+  - scoring clients get `max_retries=2`;
+  - `main_loop` logs the full `BaseException` traceback, including the cancellation message, before cleanup;
+  - `_on_component_done` logs failed, cancelled and normal-return components by name;
+  - CPU tests in `tests/ohara/test_orchestrator_failures.py`.
+
+  Relaunched as 5075 (`runs/opd1-v3f`), with `pad_to_seq_len` off, AC full + chunk 2048, direct URLs and 256 per engine.
+  Eval watcher 5076. 5068 (the no-pad A/B, `runs/opd1-v3e`) was cancelled during server bring-up to pick up the fixes.
+
+### O-D19. "Orchestrator interrupted ... forcing cleanup" is a SIGTERM from ohara_launch, not router load (5062, 22:04:56 UTC Nov 8) — WRONG, see O-D20
+- **What:** 5062 (256 per engine; only 11 failed session releases, 2 failed episodes) logged the same "interrupted after
+  3m 0s — forcing cleanup (not a clean exit)" as 5059, with no traceback; cleanup then hung at "Stopping orchestrator
+  components". All six env pools were alive and starting episodes at 22:04:40.
+- **Mechanism:** `ohara_launch.py` polls its children (6 env-worker pools + the orchestrator, each behind `uv run`); if
+  ANY exits it raises SystemExit and SIGTERMs every process group, so the orchestrator sees a cancellation and logs
+  "interrupted". The launcher did not say which child exited or with what code.
+- **Fix in progress:** `ohara_launch` now logs `[ohara_launch] <pool-N|orchestrator> (pid) exited with code C` and any
+  signal it receives. Relaunched as 5066 (`runs/opd1-v3d`) with direct engine URLs (`OPD_USE_ROUTER=0`, no router in the
+  generation path), 256 per engine; eval watcher 5067. Next: identify the exiting child and make pool exits non-fatal
+  (restart the pool) if it recurs.
+
+### O-D18. v3 (5059) wedged at batch 497/512: router overload at ~13.8k in flight, orchestrator self-interrupted (21:44-21:50 UTC Nov 8)
+- **What:** after the v0 push (21:43:07) the single-process uvicorn router on the head node failed under ~13.8k concurrent
+  connections (36 engines x 384): 2,048+ inference-session releases failed with `ConnectTimeout` / `TimeoutError`, traces
+  got `ReadError` / 500 (12 episodes failed). At 21:48:16 the orchestrator logged "interrupted after 5m 3s — forcing
+  cleanup (not a clean exit)" with no traceback; its python process exited, in-flight fell to 0, the batch stuck at
+  497/512 and the trainer, router and pools waited. Not OOM (head node 795 GB available).
+- **Diagnosis (5062 head node, worker-5):** fd limits are 1,048,576 for every role (not the cause); kernel `somaxconn` and
+  `tcp_max_syn_backlog` are 4096 (cap uvicorn's backlog; no root to raise); ephemeral port range 32768-60999 (~28k):
+  env workers and router share the head node, so every stream to the one destination `worker-5:8090` takes a local
+  port; 13.8k live streams plus TIME_WAIT churn from session releases exhaust it -> ConnectTimeout. Structural fix: direct
+  engine URLs (fork `inference/direct.py`, 42 tests; `OPD_USE_ROUTER=0`), traffic spread over 36 destinations.
+- **Action:** relaunched as 5062 (`runs/opd1-v3c`) at 256 per engine (~9.2k in flight; the vLLM agent measured 256 = 512
+  on 1108d). Open: router scaling (several router processes, or env workers addressing engines directly) and why the
+  orchestrator interrupts itself without a traceback.
+
+### O-D17. v3 (5057) died at startup: serve scripts staged the unvalidated harvested bundle by default (21:29-21:32 UTC Nov 8)
+- **What:** the ohara snapshot for v3 carried the precompiled child's `serve_*.sh`, which staged
+  `$OHARA_AR/opd/precompiled/<pin>` whenever it existed. Every engine staged the harvested `1108d` bundle
+  (`validation=harvested-unvalidated`) with `STRICT_PRECOMPILED=1` and stopped on the known CuTeDSL compile
+  (`get_max_active_clusters`, fixed only in pin 1108d1). An engine launcher exited -> `--kill-on-bad-exit` tore down the
+  job. I had not passed `BUNDLE=none`. Cost ~4 min.
+- **Fix:** bundle staging is opt-in (`stage.sh`: no explicit `BUNDLE` / `<ROLE>_PRECOMPILED_BUNDLE` -> `none`); serve scripts
+  no longer default to the pin's bundle. Relaunched as 5059 (`runs/opd1-v3b`) with `BUNDLE=none`; eval watcher 5060.
+
+### O-D16. Engines idle between steps: the prime-rl trainer ran 150x slower than its bench (memory pressure) (20:00-21:28 UTC Nov 8)
+- **What:** after each shipped batch the orchestrator waited for the policy (`time/wait_for_policy` 619 s / 1,115 s) and all
+  36 engines sat at 0 running requests; the dispatcher still counted ~13k episodes "in flight" (finished in the env pools,
+  waiting to ship). Not a pause bug: the weight receiver pauses engines only after the trainer offers a version
+  (`wait_published` on `.sender_ready`), and the engine logs show pause -> update -> resume once per broadcast.
+- **Cause:** trainer forward/backward took 510 s (5032 step 2, ~1.1M tokens, 134 tok/s/GPU) and 855 s (v2 step 1,
+  113 tok/s/GPU) vs 21.5k tok/s/GPU in the scaling bench, with peak memory 276.5 / 280.6 GiB of 288. The no-activation-
+  checkpointing config picked from the bench (255 GiB on synthetic fixed-length rows) runs at the memory limit on
+  real variable-length packed rows; plus variable row lengths can recompile Triton kernels per length (E4).
+- **Fix (5057, v3):** `configs/ohara/trainer_opd_16gpu.toml` = full activation checkpointing + LM-head chunk 2048 (bench:
+  16.5k tok/s/GPU at 79 GiB on 8 GPUs) and orchestrator `pad_to_seq_len = true` (one static row shape). Fresh from
+  SFT-2 as `opd1-primerl-v3` (`runs/opd1-v3`); eval watcher moved (5058).
+- **v2 gate (top_k fix, O-D15) PASSED at step 1:** mismatch_kl 0.0037 (pools 0.0023-0.0077), IcePop masked 0.26%,
+  grad norm 1.05.
+
+### O-D15. prime-rl trainer ran the MoE with 2 experts/token instead of 8: transformers dropped `top_k` (19:49-20:45 UTC Nov 8)
+- **What:** runs 5032 / 5038 logged trainer-vs-engine `mismatch_kl` 0.73-0.74 per token (max 3,871; math 0.47 ... stem 1.01)
+  and IcePop masked 31-35% of tokens, while each side matched the native model in isolation. Sampling config was clean
+  (`--generation-config vllm`, T 1, top_p 1, no penalties); the v0 NCCL push was bit-exact (4 engine traces unchanged,
+  both n-gram tables equal to the export at bf16).
+- **Cause (diagnosis child, worker-14):** transformers 5.22 treats `top_k` as a *generation* key and discards it in
+  `PretrainedConfig.__init__`. Our HF config's `top_k=8` is the number of routed experts; the wrapper rebuilt the native
+  `Config` from `config.to_dict()` and got the dataclass default `top_k=2`. The trainer port's parity tests used a tiny
+  config whose default was also 2, so they could not see it.
+- **Fix:** `OharaHybridConfig.__init__` restores `self.top_k = native.top_k` (fork `ohara_hybrid/configuration.py`) +
+  config round-trip / expert-count regression test. On 20 real traces (10,812 tokens): mismatch_kl 0.703 -> 0.00705,
+  IcePop masked 34.9% -> 0.45%; 32k packing checked.
+- **Guard (coordinator):** `_assert_native_architecture` in the wrapper raises at model build unless every
+  architecture field (top_k, num_experts, layout, window, topk, rope thetas, document_mask, eos, n-gram layers, ...)
+  equals the checkpoint's own config.json and every GroupedMoE selects `top_k` experts with a router_bias buffer.
+- **Impact:** every trained step of 5032 / 5038 used the 2-expert forward; discarded. Fresh restart from SFT-2 as
+  5046 (`runs/opd1-v2`, W&B `opd1-primerl-v2`); gate on steps 1-2: mismatch_kl <= 0.01, IcePop < 1%, finite grad norm.
+  Eval watcher restarted on worker-14 for v2 (5047).
+- **Also:** the fork's only remote `upstream` (PrimeIntellect) now has its push URL disabled; the fork is never pushed.
+
+### O-D14. Launch 5031: 17 of 36 student engines hung at startup on flashinfer's shared JIT lock (19:20-19:33 UTC Nov 8)
+- **What:** 17 engines stopped after `kv_cache_planning ... Add 2 padding layers` (weights loaded, 52 GB/GPU, 0% util);
+  the trainer waited at the v0 broadcast and the orchestrator at the router. SIGUSR1 stack dumps (1108d,
+  `$OHARA_AR/opd/stacks`) showed every stuck EngineCore in `profile_run -> _dummy_sampler_run -> flashinfer
+  top_k_top_p_sampling -> jit.core.build_and_load -> filelock._poll_until_acquired`.
+- **Cause:** flashinfer's JIT cache defaults to `~/.cache/flashinfer` = NFS home, shared by every engine on every node.
+  The sampling module (`cached_ops/sampling/sampling.so`) was being rebuilt (mtime 19:32) under one FileLock, so engines
+  queued behind serialized nvcc builds (likely triggered by an engine killed mid-build when 5029 was cancelled).
+- **Fix:** `serve_student.sh` / `serve_teacher.sh` give every server its own `FLASHINFER_WORKSPACE_BASE` on node-local
+  disk (`/tmp/opd-flashinfer/<node>/gpu<g>`), seeded from the shared cache without lock files (prebuilt .so, no
+  rebuild, no shared lock). Relaunched as 5032 (same 15-node layout).
+- **Follow-up (user directive, 19:40): precompiled artifacts, no JIT at server startup.** Read-only bundles under
+  `$OHARA_AR/opd/precompiled/<pin|teacher>/` (flashinfer modules/cubins, Triton, quack, vLLM AOT; MANIFEST with every
+  file's md5, pin, versions, arch; spec + warm-up recipe in `precompiled/README.md`). Harvested from 5032:
+  `teacher-qwen3-30b-a3b-thinking-2507` (20,321 files, MANIFEST f615b773) and `1108d` (21,443 files, 18baa821), both
+  `harvested-unvalidated`. `serve_*.sh` stage the bundle to node-local `/tmp`, preflight pin/versions/arch/md5, and
+  flag any compile event (`STRICT_PRECOMPILED=1` default in bundle mode; `BUNDLE=none` = this entry's fallback).
+  Bring-up before (5032): students 196-212 s, teachers 567-619 s to /health. After: pending a strict-restart
+  validation on a free GPU; launches use `BUNDLE=none` until then. The vLLM agent builds the validated student bundle.
+- **Layout record:** the host order from `scontrol show hostnames` is the allocation order, not numeric, so the
+  roles land on: engines w1,2,4,6,7,8,11,12,15; teachers incl. w0; trainer/router head w5 (consistent with the URL
+  lists, which use the same order). Reports must read the roles from `<run>/launch/<job>/` rather than assume
+  numeric order.
+
+### O-D13. prime-rl full launch 5029: roles assigned by srun task id, URL lists by host order (19:12-19:17 UTC Nov 8)
+- **What:** `launch_cluster.sbatch` built the student/teacher URL lists from the sorted host list (engines = hosts[0..E),
+  teachers = next K, trainer head = hosts[E+K]), but `launch_role.sh` picked each node's role from `SLURM_PROCID`, and srun
+  mapped task ids to nodes in a different order. Engines came up on worker-1/2/4/6/11/12/15 while the router polled
+  worker-0..6; the trainer loaded SFT-2 and waited to broadcast v0; no rollout could start. Cost ~6 min.
+- **Fix:** `launch_role.sh` takes `ROLE_IDX` = this node's index in `OPD_HOSTS` (`SLURMD_NODENAME`), falling back to
+  `SLURM_PROCID` only without `OPD_HOSTS`. Relaunched as 5031 on 15 nodes (worker-7/8 added): 9 engine, 2 teacher,
+  4 trainer, 384 in flight per engine (vLLM agent: 1108d is bound by eager mixed steps; 512 gives no gain, higher TTFT).
+- **Also (1108c smoke, 19:07):** the trainer launch config lacked `ep = cp = 1`, so prime-rl defaults enabled EP and the
+  HybridCED adapter refused (`FSDP data parallelism only`). Fixed in `ohara_hybrid/trainer.toml`. And 1108c's CUDA-graph
+  capture took ~95 s per size (MoE autotune, O-D11): 83 sizes would have been 2+ h; the smoke captured 5 sizes.
+
+### O-D12. Our trainer's distributed DCP load misrestores the row-sharded n-gram tables across world sizes — OPEN (found 19:00 UTC Nov 8)
+- **What (weight-sync child, job 5008):** loading SFT-2 (`runs/sft2/ckpt/step_00000834`, saved at 64 ranks) through our
+  trainer's `init_from` on 4 GPUs gives `ngrams.{0,1}.embedding.weight` max differences 0.4976 / 0.4860 vs the HF export,
+  while independent single-process DCP reads (`model_state_from_checkpoint`) equal the HF export exactly. So the
+  `RowShardedEmbedding` reshard path in `ohara/pretrain/checkpoint.py` (`_wrap` "rows" kind, ceil split per world) loads
+  the wrong rows when the load world differs from the save world.
+- **Impact:** the prime-rl trainer loads from the HF export (exact; unaffected). Our own-loop stage-1 attempts (12 GPUs,
+  init_from the 64-rank SFT-2 DCP) would have trained with corrupted n-gram tables; none completed a step. Any earlier
+  run that resumed / init_from at a different world size (S21 smokes at 8 nodes from 16/18-node checkpoints?) must be
+  checked.
+- **Open:** reproduce on CPU with two world sizes, fix the reshard, add a regression test. Not on the OPD critical path.
+
+### O-D11. Pin 1108c still stalls on the real OPD request mix: live quack GEMM autotuning (throughput child, 18:20-18:45 UTC Nov 8)
+- **What:** 16 configs x 300 s on worker-7/8 (real prompts, efforts low/medium/high, 16k gens, `OHARA_VLLM_STATS=1`): every
+  run had 10 s windows of zero output; 720-1,480 tok/s/GPU, 16-35 completions/min, TTFT p95 35-150 s (bench: 18.5k).
+- **Cause (engine log 4989 ~line 981):** back-to-back quack GEMM autotune searches of 17.49 + 17.82 s during inference, at the
+  recurring pauses. Separate from the G-prefill SDPA fallback 1108c fixed. quack has no no-tune switch; its disk cache is on by
+  default ($HOME/.quack/cache) and the gemm key excludes M, so another tuned function or a varying key is re-tuning.
+- **Action:** vLLM agent: fixed / pre-tuned configs per token bucket shipped read-only in the next pin (1108d) + startup warmup
+  (also the ~50 s CuTeDSL first-burst compile); acceptance = our replayer at 256-512 in flight, no zero windows, >= 5k tok/s/GPU.
+  Diagnostic suggested: `QUACK_PRINT_AUTOTUNING=1`. The full launch waits on 1108d; the E2E smoke runs on 1108c.
+
+### O-D10. Plugin pin 1108c could not be installed in place: read-only snapshot (job 4956, 18:08 UTC Nov 8)
+- **What:** `uv pip install --no-deps -e $OHARA_AR/vllm/pins/vllm_code_1108c/scripts/vllm` failed with `Permission denied`
+  creating `ohara_vllm.egg-info/tmp_*` (the pin is read-only, contrary to the note that `scripts/vllm` stays writable).
+- **Fix:** `scripts/opd/adopt_pin.sbatch` copies the pin to `$OHARA_AR/opd/vllm_code_1108c`, checks every `.py` md5 against
+  the pin (cmp of sorted md5 lists), and installs editable from the copy into `venv-vllm-1108a` (job 4958: ADOPTED;
+  model.py cfe77071, __init__ 90059a44, config 040ded51, kernels 559d7841 = the coordinator's md5s).
+  `serve_student.sh` defaults to `PIN_TAG=1108c` and refuses to start if `ohara_vllm` imports from anywhere else
+  (env_vllm.sh silently keeps an already-importable older plugin).
+
+### O-D9. Stage 1 (4919) never logged a step: first weight push failed on every engine, rank 0 hung (17:51-17:56 UTC Nov 8)
+- **What:** after ~28 min of slow rollouts (engine stall, item 2) the first step trained and the first weight push
+  started. All 24 engines answered `/update_weights` with HTTP 500: `size mismatch for ngrams.{0,1}.embedding.weight:
+  [1041707, 224] vs [12500480, 224]`. The trainer row-shards the n-gram tables (`RowShardedEmbedding`, plain local
+  rows, not DTensors), and `weight_sync` streamed each rank's local shard as the full table. The `/update_weights`
+  HTTP call ran in a background thread that swallowed the error, so rank 0 waited forever in an NCCL broadcast
+  nobody received; the step's metrics never printed.
+- **Fix:** `weight_sync` gathers row-sharded tables (`all_gather_into_tensor` over the table's group, ceil split,
+  trimmed), entries report global shapes and are checked; HTTP errors are kept and raised; rank 0 polls the
+  broadcast and aborts on an engine error or after the timeout (no silent hang). Regression test added. 4919
+  cancelled at 17:56 (coordinator: stop if not producing steps, wait for the new plugin pin).
+- **Item 2, engine stall (vLLM agent root cause):** G-layer prefill on chunks with start > 0 (every prefix-cache hit
+  and every later chunk of a long prompt) used SDPA `causal_lower_right`, which has no fused kernel and falls back to
+  the dense MATH path (seconds per chunk); the whole batch waited. Fix (Triton bottom-right causal kernel) is in the
+  vLLM agent's A/B; a new pin follows. Also: CPU side jobs on engine nodes slow engines 3-4x; serve scripts now cap
+  threads and taskset each server to its GPU's quarter of the cores.
+- **Lesson:** run one weight push in the smoke before scale (the smoke was cut short at the user's order, O-D5).
+
+### O-D8. KL probe produced no numbers: ninja (4901), then a half-written prompt pool (4905) (16:55-17:25 UTC Nov 8)
+- **4901:** every vLLM server died on the missing `ninja` (O-D5). **4905:** servers came up (Qwen3.8-27B with
+  `--language-model-only` and Qwen3-30B-A3B-Thinking-2507 on the V2 runner, ~250 GB per GPU at 24k), then the probe
+  read `prompts/code.jsonl` while the pool job was still writing it: a cut-off last line crashed it and the job's
+  cleanup took the servers down. The probe was then dropped (user: OPD on SFT-2 only).
+- **Rules:** pool writers write a temp file and rename it into place; readers should skip bad lines. Before
+  stage 1 every pool it loads was checked complete (line counts 60k/50k/60k/40k/60k, each ending in `}\n`).
+- **Startup cost:** first start of a node takes ~14 min (flashinfer `fused_moe_trtllm_sm100` build for the 30B MoE,
+  ~5 min CUDA-graph capture for the students); later starts reuse the per-node caches. Budget it in time limits.
+- The transformers "incorrect regex pattern" warning on the SFT-2 export is benign here: its `tokenizer.json` is
+  byte-identical (md5 0fa489df) to `sft-prep/tokenizer`, which tokenized the SFT data in the same venv.
+- Not yet exercised: Qwen3.8-27B (hybrid linear attention) scoring with `prompt_logprob_token_ids` on the V2 runner;
+  stage 1 is its first test (watch `rollout/errors` and `rollout/teacher/qwen38`).
+
+### O-D7. Stage 1 (4906) trainer died at config load: stale installed `ohara` (17:21 UTC Nov 8, ~13 min lost)
+- **What:** all 28 engines and 8 Qwen3.8-27B teachers came up (12 min), then every trainer rank raised
+  `ValueError: unknown config keys under root: ['opd']`. torchrun imported the `ohara` installed in venv-pretrain,
+  not the run's code snapshot (same class as P10 / S3; supervise.py exports `PYTHONPATH=<workdir>`, my sbatch did
+  not). The job ended and tore the servers down.
+- **Fix:** `export PYTHONPATH=$C` for the trainer (stage1 + smoke), and a **preflight** at the top of stage1.sbatch:
+  print `ohara.__file__` and run the exact trainer flags with `--describe` before any server starts (seconds, not
+  12 min). Verified locally. Resubmitted as 4919 on 12 nodes (worker-4 held by an env-prep CPU job, worker-11 by
+  the KL probe).
+- **Good news from 4906:** Qwen3.8-27B served text-only (`--language-model-only`) on all 8 GPUs; the pinned plugin
+  engines came up 28/28.
+
+### O-D6. Stage 1 first submit (4902) cancelled: the pinned plugin predated the in-place reload fixes (17:05-17:10 UTC Nov 8)
+- **What:** the 16:56 pin `vllm_code_1108a` has `model.py` md5 `1501068a`; the vLLM agent's NCCL weight-transfer PASS
+  (job 4896) needs the later `5a68520d` (ohara modules opted out of vLLM's layerwise meta reload; gate/up halves
+  buffered and fused once both arrive). With the old copy, in-place weight updates could silently break.
+- **Fix:** `scripts/opd/repin_code.sbatch` copied the current code to `vllm_code_1108b` and re-pointed the
+  `venv-vllm-1108a` editable install at it (tree md5 `f6bfa50d`, PIN.txt); serve scripts take `PIN_TAG=1108b
+  VENV_TAG=1108a`. Stage 1 resubmitted as 4906. Cost: ~5 min (4902 cancelled 34 s in, while loading).
+
+### O-D5. Smoke 4889: every vLLM server died with `FileNotFoundError: 'ninja'` (16:59-17:01 UTC Nov 8)
+- **What:** the pinned venv's `bin/` was not on PATH (the original setup ran `venv-vllm/bin/vllm` with an activated
+  env), and vLLM's JIT compile shells out to `ninja`. Student, probe student and teacher all failed at engine init.
+- **Fix:** `export PATH=$VLLM_VENV/bin:$PATH` in `scripts/opd/serve_{student,teacher}.sh`. The smoke was cut
+  short at the user's order ("start stage 1 now"); stage 1 is the at-scale smoke (phase A kernel tests passed on
+  GB300, 12/12).
+
+### O-D4. Prompt-pool build: four tooling traps (prompt agent, 16:20-17:20 UTC Nov 8)
+- **`scripts/data` is never in code snapshots:** the `.gitignore` rule `data/` also matches `scripts/data`, so
+  `git ls-files` snapshots (and `scripts/opd/sync.sh`) miss `decontam.py` / `sources.py`; the first prompt jobs
+  died with `ModuleNotFoundError: decontam`. Workaround: copy `scripts/data` into the snapshot explicitly.
+  Open: anchor the ignore rule (`/data/`).
+- **Shared code dir clobbered:** `$OHARA_AR/opd/code` was recreated by another agent while jobs read it. Rule: one
+  snapshot dir per task (`opd/src/<stamp>`, `opd/code_prompts`).
+- **`sbatch --export=ALL,FPOOLS=a,b` passes only `a`:** commas split the export list (same as P41); pools are now
+  `:`-separated.
+- **A probe script named `inspect.py` shadowed the stdlib module** and broke `pyarrow` (circular import).
+- Data notes: norm parquet is metadata only (prompt work re-reads `raw/` through the adapters); swe_v3 prompts
+  carry no tool schemas although the trajectories call tools (same gap in the SFT data).
+
+### O-D3. Teacher download OOM-killed at 8 GB on Qwen3-30B-A3B-Thinking-2507 (job 4850, 16:29 UTC Nov 8)
+- **What:** after Qwen3-1.7B finished (17 s), the 30B download died within 13 s: MaxRSS 8.5 GB at an 8G cap. Same
+  class as E1 / I67: the xet downloader buffers whole ranges in memory.
+- **Fix:** 32G and `HF_XET_HIGH_PERFORMANCE=0` in `scripts/opd/fetch_{teachers,export}.sbatch`; resubmitted as 4852
+  (30B-Thinking + Qwen3.8-27B) and 4853 (SFT-2 export; the 8G job 4851 was cancelled before it could hit the same
+  limit). Note: `du` on the NFS cache right after a download reports a few MB for multi-GB blobs; check with `ls -l`.
+
+### O-D2. Teacher download job failed at once: `hf download` took `original/*` as a filename (job 4849, ~16:20 UTC Nov 8)
+- **What:** `hf download REPO --exclude "*.pth" "original/*"`: `--exclude` takes one pattern, so the second became a
+  positional filename. hf ignored the excludes and tried to fetch `original/*`, then exited with "File not found".
+  No data written beyond the cache stub.
+- **Fix:** one `--exclude` per pattern (`scripts/opd/fetch_teachers.sbatch`), resubmitted as job 4850. Cost: ~2 min.
+
+### O-D1. Qwen3.8-27B is not same-tokenizer as Qwen3 (found while choosing teachers, ~16:00 UTC Nov 8)
+- **What:** the user proposed Qwen3.8-27B as the OPD teacher. Its tokenizer files show vocab 248,320 (ours 151,936),
+  `<|im_end|>` = 248046, `<think>` = 248068; only 281 of our 151,643 token strings keep their id. The same holds for
+  Qwen3.5 / 3.6. Token-level OPD against it is impossible.
+- **Decision (user):** keep Qwen3.8-27B for chat / math / code / STEM through cross-tokenizer scoring
+  (`ohara/opd/xtok.py`, byte-boundary chunk alignment; 92-100% of chunks 1:1 on real text) and use a same-vocab
+  Qwen3 thinking teacher for tool calling (Qwen3.8 also uses XML tool calls).
+
 ## Eval suite build (base + post-trained suites, Nov 6)
 
 Built by the eval thread. It covers `scripts/eval/` (except `long_context_eval.*`), with code synced

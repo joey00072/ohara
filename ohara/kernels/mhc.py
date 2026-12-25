@@ -19,6 +19,8 @@ in torch. At most 4 branches.
 
 import torch
 
+from ohara.kernels._specialization import no_specialize
+
 try:
     import triton
     import triton.language as tl
@@ -31,7 +33,7 @@ def _chunk(dim):
 
 
 if triton is not None:
-    @triton.jit
+    @triton.jit(do_not_specialize=no_specialize('N'))
     def _mix(R, OUT, POST, FN, SCALE, BASE, NEW, MIX, H, RMS, PRE, N, eps,
              NB: tl.constexpr, D: tl.constexpr, M: tl.constexpr, MP: tl.constexpr,
              BT: tl.constexpr, BK: tl.constexpr, WRITE: tl.constexpr):
@@ -70,7 +72,7 @@ if triton is not None:
         pre = tl.sigmoid(mixes * tl.load(SCALE) + base[None, :]) + 1e-6
         tl.store(PRE + rows[:, None] * NB + cols[None, :], pre, live[:, None] & (cols < NB)[None, :])
 
-    @triton.jit
+    @triton.jit(do_not_specialize=no_specialize('N'))
     def _mix_partial(R, OUT, POST, FN, NEW, PART, SQ, N,
              NB: tl.constexpr, D: tl.constexpr, M: tl.constexpr, MP: tl.constexpr,
              BT: tl.constexpr, BK: tl.constexpr, WRITE: tl.constexpr):
@@ -102,7 +104,7 @@ if triton is not None:
                  live[:, None] & (cols < M)[None, :])
         tl.store(SQ + rows * (D // BK) + part, squares, live)
 
-    @triton.jit
+    @triton.jit(do_not_specialize=no_specialize('N'))
     def _mix_finish(PART, SQ, SCALE, BASE, MIX, H, RMS, PRE, N, eps,
                     NB: tl.constexpr, D: tl.constexpr, M: tl.constexpr, S: tl.constexpr,
                     SP: tl.constexpr, MP: tl.constexpr, BT: tl.constexpr):
@@ -126,7 +128,7 @@ if triton is not None:
         pre = tl.sigmoid(mixes * tl.load(SCALE) + base[None, :]) + 1e-6
         tl.store(PRE + rows[:, None] * NB + cols[None, :], pre, live[:, None] & (cols < NB)[None, :])
 
-    @triton.jit
+    @triton.jit(do_not_specialize=no_specialize('N'))
     def _branch_sum(NEW, PRE, X, N, NB: tl.constexpr, D: tl.constexpr, BT: tl.constexpr, BK: tl.constexpr):
         rows = tl.program_id(0) * BT + tl.arange(0, BT)
         live = rows < N
@@ -138,7 +140,7 @@ if triton is not None:
             x += weight[:, None] * tl.load(NEW + wide * (NB * D) + i * D + k[None, :], live[:, None], 0.).to(tl.float32)
         tl.store(X + wide * D + k[None, :], x.to(X.dtype.element_ty), live[:, None])
 
-    @triton.jit
+    @triton.jit(do_not_specialize=no_specialize('N'))
     def _pre_grad(R, DX, DPRE, N, NB: tl.constexpr, NBP: tl.constexpr, D: tl.constexpr,
                   BT: tl.constexpr, BK: tl.constexpr):
         rows = tl.program_id(0) * BT + tl.arange(0, BT)
@@ -154,7 +156,7 @@ if triton is not None:
                 total += tl.where(branches[None, :] == i, tl.sum(g * r.to(tl.float32), 1)[:, None], 0.)
         tl.store(DPRE + rows[:, None] * NB + branches[None, :], total, live[:, None] & (branches < NB)[None, :])
 
-    @triton.jit
+    @triton.jit(do_not_specialize=no_specialize('N', 'chunk'))
     def _backward(R, OUT, POST, FN, DX, DH, PRE, COEF, DNEW, DR, DOUT, DPOST, DFN, N, chunk,
                   NB: tl.constexpr, NBP: tl.constexpr, D: tl.constexpr, M: tl.constexpr, MP: tl.constexpr,
                   BT: tl.constexpr, BK: tl.constexpr, WRITE: tl.constexpr, GRAD_IN: tl.constexpr,

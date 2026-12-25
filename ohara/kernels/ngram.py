@@ -19,6 +19,8 @@ import math
 
 import torch
 
+from ohara.kernels._specialization import no_specialize
+
 try:
     import triton
     import triton.language as tl
@@ -48,7 +50,7 @@ if triton is not None:
             z += weight[None, :] * value * scale[:, None]
         return z
 
-    @triton.jit
+    @triton.jit(do_not_specialize=no_specialize('N'))
     def _stats(R, K, V, WK, WQ, A, C, RK, RQ, P, N, eps_k, eps_q, eps_c, inv_sqrt_d,
                NB: tl.constexpr, NBP: tl.constexpr, D: tl.constexpr, BT: tl.constexpr, BK: tl.constexpr):
         rows = tl.program_id(0) * BT + tl.arange(0, BT)
@@ -85,7 +87,7 @@ if triton is not None:
         tl.store(RQ + out, rq, mask)
         tl.store(P + out, dots, mask)
 
-    @triton.jit
+    @triton.jit(do_not_specialize=no_specialize('N', 'L'))
     def _output(R, V, A, C, CW, WC, OUT, N, L, NB: tl.constexpr, D: tl.constexpr, SIZE: tl.constexpr,
                 DIL: tl.constexpr, BT: tl.constexpr, BK: tl.constexpr, POS, DOC: tl.constexpr):
         rows = tl.program_id(0) * BT + tl.arange(0, BT)
@@ -103,7 +105,7 @@ if triton is not None:
             r = tl.load(R + offsets, live[:, None], 0.).to(tl.float32)
             tl.store(OUT + offsets, (r + v * a[:, None] + z * tl.sigmoid(z)).to(OUT.dtype.element_ty), live[:, None])
 
-    @triton.jit
+    @triton.jit(do_not_specialize=no_specialize('N', 'L'))
     def _dz(G, V, C, CW, WC, DZ, DA, N, L, NB: tl.constexpr, NBP: tl.constexpr, D: tl.constexpr,
             SIZE: tl.constexpr, DIL: tl.constexpr, BT: tl.constexpr, BK: tl.constexpr, POS, DOC: tl.constexpr):
         rows = tl.program_id(0) * BT + tl.arange(0, BT)
@@ -126,7 +128,7 @@ if triton is not None:
                 grad_a += tl.where(branches == i, tl.sum(g * v, 1)[:, None], 0.)
         tl.store(DA + rows[:, None] * NB + branches, grad_a, live[:, None] & (branches < NB))
 
-    @triton.jit
+    @triton.jit(do_not_specialize=no_specialize('N', 'L'))
     def _transpose(DZ, V, C, CW, WC, DVC, DC, N, L, NB: tl.constexpr, NBP: tl.constexpr, D: tl.constexpr,
                    SIZE: tl.constexpr, DIL: tl.constexpr, BT: tl.constexpr, BK: tl.constexpr, POS,
                    DOC: tl.constexpr):
@@ -158,7 +160,7 @@ if triton is not None:
             tl.store(DVC + wide * D + k[None, :], grad_v, live[:, None])
         tl.store(DC + rows[:, None] * NB + branches, grad_c, live[:, None] & (branches < NB))
 
-    @triton.jit
+    @triton.jit(do_not_specialize=no_specialize('N'))
     def _grads(R, K, G, V, A, E, CK, CQ, DM, DVC, WK, WQ, DR, DK, DV, N, NB: tl.constexpr, D: tl.constexpr,
                BT: tl.constexpr, BK: tl.constexpr):
         rows = tl.program_id(0) * BT + tl.arange(0, BT)
@@ -182,7 +184,7 @@ if triton is not None:
             grad_v += g * tl.load(A + rows * NB + i, live, 0.)[:, None]
         tl.store(DV + wide * D + k[None, :], grad_v.to(DV.dtype.element_ty), live[:, None])
 
-    @triton.jit
+    @triton.jit(do_not_specialize=no_specialize('N', 'L', 'chunk'))
     def _param_grads(R, K, DZ, V, C, E, SKR, STAPS, N, L, chunk, NB: tl.constexpr, D: tl.constexpr,
                      SIZE: tl.constexpr, SIZEP: tl.constexpr, DIL: tl.constexpr, BT: tl.constexpr, BK: tl.constexpr,
                      POS, DOC: tl.constexpr):

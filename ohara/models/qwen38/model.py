@@ -65,13 +65,20 @@ class DenseMLP(nn.Module):
 
 class Experts(GroupedMoE):
     def __init__(self, cfg):
+        # ``shared_expert_dim`` (hybrid Config): 0 = one routed expert's width, > 0 = that width,
+        # < 0 = no shared expert (and no shared output gate).
+        shared = getattr(cfg, "shared_expert_dim", 0) or cfg.expert_dim
         super().__init__(
             cfg.hidden_size, cfg.expert_dim, cfg.num_experts, cfg.top_k,
-            num_shared_experts=1, gate_fn="softmax", quantile_balancing=cfg.quantile_balancing,
+            num_shared_experts=int(shared > 0), gate_fn="softmax", quantile_balancing=cfg.quantile_balancing,
             expert_layout=getattr(cfg, "expert_layout", "split"),
         )
         self.backend = cfg.backend
-        self.shared_output_gate = nn.Linear(cfg.hidden_size, 1, bias=False)
+        if shared > 0 and shared != cfg.expert_dim:  # a shared expert wider or narrower than one routed expert
+            self.shared_gate = nn.Linear(cfg.hidden_size, shared, bias=False)
+            self.shared_up = nn.Linear(cfg.hidden_size, shared, bias=False)
+            self.shared_down = nn.Linear(shared, cfg.hidden_size, bias=False)
+        self.shared_output_gate = nn.Linear(cfg.hidden_size, 1, bias=False) if shared > 0 else None
         if self.expert_layout == "split":
             # Optional ``moe.gate_up_cache(w_gate, w_up)``, set by the trainer after each weight update.
             # A stale cache silently runs old weights; None rebuilds the fused copy every call.
@@ -91,7 +98,8 @@ class Experts(GroupedMoE):
             weights, indices = probabilities.topk(self.num_experts_per_tok, dim=-1)
             weights = weights / weights.sum(-1, keepdim=True)
         out = self.routed(flat, indices, weights)
-        out = out + self._shared(flat) * self.shared_output_gate(flat).sigmoid()
+        if self.shared_output_gate is not None:
+            out = out + self._shared(flat) * self.shared_output_gate(flat).sigmoid()
         if self.training:
             # Feeds the inherited ``expert_load`` monitor, like GroupedMoE and the EP block.
             self.expert_counts += count_experts(indices, self.num_experts)

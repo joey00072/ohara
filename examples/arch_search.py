@@ -23,14 +23,17 @@ from pathlib import Path
 
 import torch
 import torch.nn.functional as F
+from huggingface_hub import hf_hub_download
 from torch import nn
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, IterableDataset
 
 from ohara.models.hybrid import Config, HybridCED
+from ohara.models.hybrid.model import ShortConv
 from ohara.modules.moe import apply_qb_update
 from ohara.optimizer import build_muon_adamw
 from ohara.runtime import EngineConfig, OharaEngine, PrecisionConfig, PrecisionMode
 from ohara.scaling import CosineWeightDecayScheduler, MuonMomentumScheduler, WarmupStableDecayScheduler
+from ohara.pretrain.zephon_data import qwen3_tokenizer
 from ohara.tokenbin import TokenBinDataset
 from ohara.tokenizer import get_token_bytes, get_tokenizer
 from ohara.trainer import Trainer
@@ -82,6 +85,69 @@ VARIANTS = {
                  "ngram_layers": "two", "global_rope": True, "num_experts": 256, "ngram_vocab": 1_562_501,
                  "mtp_steps": 0},
 }
+# Short-convolution ablation (Inkling 2 / Canon layers) on final_v2, each with and without RoPE
+# ("nope": rotary_dim=0, no positions in any layer; the convolutions are then the only local order signal).
+for _name, _conv in {"": "none", "_kv": "kv", "_canon": "canon", "_post": "post", "_allconv": "kv+canon+post"}.items():
+    VARIANTS[f"conv{_name or '_base'}"] = VARIANTS["final_v2"] | {"short_conv": _conv}
+    VARIANTS[f"conv{_name or '_base'}_nope"] = VARIANTS["final_v2"] | {"short_conv": _conv, "rotary_dim": 0}
+# Inkling's learned relative logits on every attention layer, with and without RoPE / convolutions.
+for _name in ("base", "allconv", "base_nope", "allconv_nope"):
+    VARIANTS[f"rel_{_name}"] = VARIANTS[f"conv_{_name}"] | {"rel_bias": True}
+# No-RoPE knobs on the full Inkling recipe: bias over the whole 2k context on F/G/P, a wider mixing
+# vector, and Inkling-like wider S windows (the window also sets the S layers' bias extent).
+VARIANTS["rel_allconv_nope_ext2k"] = VARIANTS["rel_allconv_nope"] | {"rel_extent": 2048}
+VARIANTS["rel_allconv_nope_r32"] = VARIANTS["rel_allconv_nope"] | {"rel_dim": 32}
+VARIANTS["rel_allconv_nope_w512"] = VARIANTS["rel_allconv_nope"] | {"window": 512}
+VARIANTS["rel_allconv_nope_w1024"] = VARIANTS["rel_allconv_nope"] | {"window": 1024}
+# Convolutions in the encoder only (plus G layers' kv conv, which reads the encoder output): the
+# decoder-skipping prefill stays exact.
+VARIANTS["conv_allconv_enc"] = VARIANTS["conv_allconv"] | {"short_conv_scope": "encoder"}
+VARIANTS["rel_allconv_nope_enc"] = VARIANTS["rel_allconv_nope"] | {"short_conv_scope": "encoder"}
+# KDA encoder (S -> K), each against its SWA counterpart: conv_base, conv_allconv_enc, rel_base_nope,
+# rel_allconv_nope_enc. KDA keeps its own q/k/v convolutions in every variant.
+for _name, _swa in {"base": "conv_base", "allconv_enc": "conv_allconv_enc", "base_nope": "rel_base_nope",
+                    "allconv_nope_enc": "rel_allconv_nope_enc"}.items():
+    VARIANTS[f"kda_{_name}"] = VARIANTS[_swa] | {"encoder_kda": True}
+# Full attention (F/G/P) is always NoPE from here on ("nope" = no positional encoding). SWA layers keep
+# RoPE unless the name says nope; K layers never have positions. "conv" = encoder-only kv+canon+post;
+# "rel" = Inkling relative logits on every softmax-attention layer.
+_NOPE_FULL = {"global_rope": False}
+_CONV_ENC = {"short_conv": "kv+canon+post", "short_conv_scope": "encoder"}
+VARIANTS["swa_base"] = VARIANTS["final_v2"] | _NOPE_FULL  # S RoPE, F/G/P NoPE (HySparse2-style)
+VARIANTS["swa_conv"] = VARIANTS["swa_base"] | _CONV_ENC
+VARIANTS["swa_rel_nope"] = VARIANTS["rel_base_nope"]
+VARIANTS["swa_rel_conv_nope"] = VARIANTS["rel_allconv_nope_enc"]
+VARIANTS["kda_nope"] = VARIANTS["swa_base"] | {"encoder_kda": True}  # no RoPE left anywhere
+VARIANTS["kda_conv_nope"] = VARIANTS["kda_nope"] | _CONV_ENC
+VARIANTS["kda_rel_nope"] = VARIANTS["kda_base_nope"]
+VARIANTS["kda_rel_conv_nope"] = VARIANTS["kda_allconv_nope_enc"]
+# Selected architecture (Nov 14): KDA encoder + encoder convs, NoPE everywhere with relative logits,
+# both n-gram modules in the encoder so prefill can skip the decoder. "_relsfg": P layers keep the
+# Triton sparse kernel without the bias (the fast path); "_ngdec": the old decoder n-gram placement.
+VARIANTS["kda_final"] = VARIANTS["kda_rel_conv_nope"] | {"ngram_layers": "encoder_two"}
+VARIANTS["kda_final_relsfg"] = VARIANTS["kda_final"] | {"rel_layers": "SFG"}
+# Qwen3 reference in the same framework (same trainer, data, optimizer and MoE): every layer full
+# causal attention with its own GQA KV, full-head RoPE theta 1e6, QK-norm, no output gate, plain
+# pre-norm residual, no n-gram / MTP / convolutions. "qwen3_kv": KV heads = query heads (MHA).
+VARIANTS["qwen3"] = {"layout": "full", "bridge": "none", "residual": "plain", "global_rope": True,
+                     "rotary_dim": 128, "rope_theta": 1_000_000.0, "attn_output_gate": False,
+                     "ngram_layers": (), "mtp_steps": 0, "qwen3_kv": True}
+# MoE for the scaling comparison (both architectures): DeepSeek-style fine-grained routed experts
+# (128, top-8, hidden/4 wide) plus the always-on shared expert, quantile balancing.
+_DSMOE = {"num_experts": 128, "top_k": 8, "quantile_balancing": True}
+# Without the n-gram lookup tables (excluded from N; this isolates their share of any gap to Qwen3).
+VARIANTS["kda_final_nong"] = VARIANTS["kda_final"] | {"ngram_layers": ()}
+VARIANTS["kda_final_relsfg_nong"] = VARIANTS["kda_final_relsfg"] | {"ngram_layers": ()}
+# Speed attribution (one component at a time on swa_base): fused relative logits on S/F/G, encoder
+# convolutions, then the KDA encoder.
+VARIANTS["speed_swa_rel"] = VARIANTS["swa_base"] | {"rel_bias": True, "rel_layers": "SFG", "rotary_dim": 0}
+VARIANTS["speed_swa_conv"] = VARIANTS["swa_base"] | {"short_conv": "kv+canon+post", "short_conv_scope": "encoder"}
+for _name in ("qwen3", "kda_final", "kda_final_relsfg", "kda_final_nong", "kda_final_relsfg_nong"):
+    VARIANTS[f"{_name}_moe"] = VARIANTS[_name] | _DSMOE
+# Stage-1 architecture with the scaling study's MoE (128 experts instead of its 256): the comparison arm.
+VARIANTS["final_v2_moe"] = VARIANTS["final_v2"] | _DSMOE
+for _name in [name for name in VARIANTS if name.startswith(("conv_", "rel_", "kda_", "swa_", "qwen3"))]:
+    VARIANTS[f"{_name}_dense"] = VARIANTS[_name] | {"dense": True}  # fast screen: dense FFN, no MoE
 
 
 def layout_for(depth, encoder_global_every=8, decoder_global_every=6):
@@ -92,14 +158,31 @@ def layout_for(depth, encoder_global_every=8, decoder_global_every=6):
     return enc + dec, encoder
 
 
-def hybrid_config(depth, overrides=None, *, vocab_size=50_304, backend="cuda"):
+def hybrid_config(depth, overrides=None, *, vocab_size=50_304, eos_token_id=50_256, backend="cuda"):
+    """``depth`` layers (even: half encoder, half decoder). The width is ``64 * depth`` unless the
+    override ``width`` sets it (real shapes, e.g. the Marin ladder's 1024 wide x 10 layers); heads are
+    ``width / 128`` (head_dim 128), an even number >= 4 when ``width`` is given. Everything else derives from the width
+    (experts width / 4, residual rank width / 8, n-gram width) unless overridden."""
     if depth < 4 or depth % 2:
         raise ValueError("depth must be even and at least 4")
     overrides = dict(overrides or {})
-    hidden = 64 * depth
+    width = overrides.pop("width", None)
+    if width is not None and (width % 128 or width // 128 < 4 or (width // 128) % 2):
+        raise ValueError(f"width {width} must be 128 x an even head count >= 4 (head_dim 128)")
+    hidden = int(width) if width is not None else 64 * depth  # the depth-tied sweep shapes (any head count)
+    if overrides.pop("dense", False):
+        # One always-on expert as wide as the default top-8 of hidden/4 experts: a dense FFN with the
+        # same active width (plus the shared expert), no routing or balancing.
+        overrides |= {"num_experts": 1, "top_k": 1, "expert_dim": 2 * hidden, "quantile_balancing": False,
+                      "router_aux_coef": 0.0}
     heads = hidden // 128
     layout, encoder = layout_for(depth, overrides.pop("encoder_global_every", 8),
                                  overrides.pop("decoder_global_every", 6))
+    if overrides.pop("qwen3_kv", False):
+        overrides["global_kv_heads"] = heads  # full MHA at every size (GQA ratios break on odd head counts)
+    if overrides.pop("encoder_kda", False):
+        # Kimi Delta Attention (K) in place of every encoder sliding-window (S) layer.
+        layout = layout[:encoder].replace("S", "K") + layout[encoder:]
     if overrides.get("layout") == "swa_only":
         # Hybrid SWA baseline: the same S/F pattern repeated, every layer its own KV.
         overrides["layout"] = layout[:encoder] + layout[:depth - encoder]
@@ -113,6 +196,7 @@ def hybrid_config(depth, overrides=None, *, vocab_size=50_304, backend="cuda"):
         "one": (2,),
         "decoder": (encoder + 2,),
         "four": tuple(range(2, depth + 1, depth // 4)),
+        "encoder_two": (2, encoder),  # both modules in the encoder: decoder-skipping prefill stays exact
     }
     if isinstance(overrides.get("ngram_layers"), str):
         overrides["ngram_layers"] = named_ngram_layers[overrides["ngram_layers"]]
@@ -122,7 +206,7 @@ def hybrid_config(depth, overrides=None, *, vocab_size=50_304, backend="cuda"):
         global_kv_heads=1, rotary_dim=32, window=128, topk=256,
         branches=4, residual_rank=hidden // 8,
         num_experts=64, top_k=8, expert_dim=hidden // 4, quantile_balancing=True,
-        ngram_layers=(2,), ngram_vocab=97_649, ngram_heads=4, ngram_dim=hidden, eos_token_id=50_256,
+        ngram_layers=(2,), ngram_vocab=97_649, ngram_heads=4, ngram_dim=hidden, eos_token_id=eos_token_id,
         backend=backend, mtp_steps=1,
     )
     return Config(**(values | overrides))
@@ -148,12 +232,12 @@ def overrides_for(args):
 def plan_run(args):
     """nanochat's rules: LR ~ sqrt(batch), weight decay ~ sqrt(batch) / horizon."""
     overrides = overrides_for(args)
-    cfg = hybrid_config(args.depth, overrides)
+    cfg = hybrid_config(args.depth, overrides, **vocabulary(args))
     counts, flops_per_token = model_stats(cfg, args.seq_len)
     # An explicit layout string fits one depth only; the reference keeps its default layout.
     explicit = isinstance(overrides.get("layout"), str) and set(overrides["layout"]) <= set("SFGP")
     reference_overrides = {k: v for k, v in overrides.items() if not (explicit and k in ("layout", "encoder_layers"))}
-    reference, _ = model_stats(hybrid_config(REFERENCE_DEPTH, reference_overrides), args.seq_len)
+    reference, _ = model_stats(hybrid_config(REFERENCE_DEPTH, reference_overrides, **vocabulary(args)), args.seq_len)
     batch = args.total_batch_size
     micro = args.device_batch_size * args.seq_len
     if batch % micro:
@@ -182,6 +266,40 @@ def plan_run(args):
         "warmup_iters": max(1, min(40, round(0.1 * iterations))),
         "muon_momentum_warmup_iters": max(1, min(400, round(0.1 * iterations))),
     }
+
+
+ZEPHON_VAL_SEED = 1234  # fixed validation sample for every --loader zephon run
+QWEN3_TOKENIZER = "Qwen/Qwen3-0.6B-Base"  # production tokenizer: EOS <|endoftext|> 151643, 151936-row embedding
+
+
+def vocabulary(args):
+    """Model vocabulary and EOS: Qwen3's under the Zephon loader, gpt-neo's for the token bins."""
+    if getattr(args, "loader", "tokenbin") == "zephon":
+        return {"vocab_size": 151_936, "eos_token_id": 151_643}
+    return {"vocab_size": 50_304, "eos_token_id": 50_256}
+
+
+class ZephonStream(IterableDataset):
+    """(inputs, targets) micro-batches from a Zephon streaming pipeline over a directory of raw
+    Parquet shards (``ohara.pretrain.zephon_data.ZephonBatches``, single process). Each ``iter()``
+    builds a fresh pipeline from ``seed``, so iterating again replays the same sequence of batches."""
+
+    def __init__(self, directory, seq_len, micro_batch, seed, tokenizer, workers):
+        self.directory, self.seq_len, self.micro_batch = directory, seq_len, micro_batch
+        self.seed, self.tokenizer, self.workers = seed, tokenizer, workers
+
+    def __iter__(self):
+        from ohara.pretrain.zephon_data import ZephonBatches
+
+        spec = {"sources": {"climbmix": self.directory}, "formats": {"climbmix": "parquet"},
+                "phases": [{"start_tokens": 0, "weights": {"climbmix": 1.0}}]}
+        loader = ZephonBatches(spec, self.seq_len, self.micro_batch, 0, 1, seed=self.seed, mode="streaming",
+                               tokenizer=self.tokenizer, workers=self.workers, run_id=f"arch-{self.seed}")
+        try:
+            while True:
+                yield loader.next_batch()
+        finally:
+            loader.close()
 
 
 class SummedLoss(nn.Module):
@@ -225,13 +343,17 @@ def train(args):
         engine = OharaEngine(EngineConfig(precision=PrecisionConfig(mode=PrecisionMode.BF16_MIXED)))
         engine.launch()
         cleanup.callback(engine.close)
-        tokenizer = get_tokenizer(hf_name=args.tokenizer, prefer_hf=True)
-        cfg = hybrid_config(args.depth, overrides_for(args))
+        tokenizer = (qwen3_tokenizer(hf_hub_download(QWEN3_TOKENIZER, "tokenizer.json")) if args.loader == "zephon"
+                     else get_tokenizer(hf_name=args.tokenizer, prefer_hf=True))
+        cfg = hybrid_config(args.depth, overrides_for(args), **vocabulary(args))
         hybrid = HybridCED(cfg)
         if args.compile:
             # Everything but the experts: the MoE router recompiles as its quantile buffer grows.
             for layer in hybrid.layers:
-                layer.attention.compile()
+                layer.attention.compile()  # K layers: fla's chunk_kda is excluded (torch.compiler.disable)
+            for module in hybrid.modules():
+                if isinstance(module, ShortConv):  # canon/post convolutions live outside attention
+                    module.compile()
                 for mixer in (layer.attention_mixer, layer.expert_mixer):
                     mixer.read, mixer.write = torch.compile(mixer.read), torch.compile(mixer.write)
             for module in [*hybrid.ngrams, hybrid.readout, hybrid.encoder_readout]:
@@ -252,17 +374,28 @@ def train(args):
             scalar_learning_rate=plan["scalar_learning_rate"],
             weight_decay=plan["weight_decay"],
         ))[0]
-        corpus = Path(args.dataset)
-        datasets = [
-            TokenBinDataset(corpus / f"{split}.bin", max_length=plan["sequence_length"],
-                            tokenizer=tokenizer, shuffle=split == "train", seed=args.seed)
-            for split in ("train", "validation")
-        ]
-        loaders = [
-            DataLoader(dataset, batch_size=plan["device_batch_size"], pin_memory=True,
-                       generator=torch.Generator().manual_seed(args.seed + offset))
-            for offset, dataset in enumerate(datasets)
-        ]
+        if args.loader == "zephon":
+            # Zephon streaming: raw Parquet, online Qwen3 tokenization (EOS after every document),
+            # packed to seq_len + 1. Training follows the run seed; validation uses one fixed seed, so
+            # every run (any seed, any architecture) is scored on the same sequences, every pass.
+            loaders = [
+                DataLoader(ZephonStream(directory, plan["sequence_length"], plan["device_batch_size"],
+                                        seed, tokenizer, args.zephon_workers),
+                           batch_size=None, pin_memory=True)
+                for seed, directory in ((args.seed, args.zephon_train), (ZEPHON_VAL_SEED, args.zephon_val))
+            ]
+        else:
+            corpus = Path(args.dataset)
+            datasets = [
+                TokenBinDataset(corpus / f"{split}.bin", max_length=plan["sequence_length"],
+                                tokenizer=tokenizer, shuffle=split == "train", seed=args.seed)
+                for split in ("train", "validation")
+            ]
+            loaders = [
+                DataLoader(dataset, batch_size=plan["device_batch_size"], pin_memory=True,
+                           generator=torch.Generator().manual_seed(args.seed + offset))
+                for offset, dataset in enumerate(datasets)
+            ]
         train_loader, val_loader = engine.prepare_dataloaders(*loaders)
         iterations = plan["num_iterations"]
         eval_batches = max(1, args.eval_tokens // (plan["device_batch_size"] * plan["sequence_length"]))
@@ -324,6 +457,11 @@ def main():
     parser.add_argument("--device-batch-size", type=int, default=16)
     parser.add_argument("--max-iters", type=int, default=0, help="override for smoke tests")
     parser.add_argument("--dataset", default="data/scaling_fineweb")
+    parser.add_argument("--loader", choices=("tokenbin", "zephon"), default="tokenbin",
+                        help="tokenbin: --dataset/{train,validation}.bin; zephon: raw Parquet dirs, Qwen3 tokenizer")
+    parser.add_argument("--zephon-train", help="directory of raw training Parquet shards (--loader zephon)")
+    parser.add_argument("--zephon-val", help="directory of raw validation Parquet shards (--loader zephon)")
+    parser.add_argument("--zephon-workers", type=int, default=8, help="Zephon tokenization workers")
     parser.add_argument("--tokenizer", default="EleutherAI/gpt-neo-125m")
     parser.add_argument("--token-bytes-cache")
     parser.add_argument("--eval-tokens", type=int, default=2**20, help="fixed validation tokens (the sweep's d<=8 count)")

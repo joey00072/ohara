@@ -126,7 +126,8 @@ def test_reference_kernels_match_documents_alone():
 
 
 @pytest.mark.parametrize("variant", [{}, {"decoder_local": "gated"}, {"residual": "gated", "xsa": "all"},
-                                     {"fused_norm_rope": True, "global_rope": False}])
+                                     {"fused_norm_rope": True, "global_rope": False},
+                                     {"short_conv": "kv+canon+post"}, {"short_conv": "kv", "rotary_dim": 0}])
 def test_packed_logits_match_documents_alone(variant):
     torch.manual_seed(0)
     cfg = tiny(**variant)

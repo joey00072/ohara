@@ -1,0 +1,20 @@
+# Metadata-only install of the ohara_vllm vLLM plugin: registers the vllm.general_plugins entry point but ships
+# NO modules, no editable finder and no .pth. The plugin code (ohara_vllm + ohara) must come from PYTHONPATH (a pin's
+# env_vllm.sh); without it vLLM cannot import ohara_vllm and HybridCED stays unregistered (engine start fails).
+[project]
+name = "ohara-vllm"
+version = "0.1.0"
+description = "Entry point only for the ohara_vllm vLLM plugin; code comes from PYTHONPATH"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.entry-points."vllm.general_plugins"]
+ohara_hybrid = "ohara_vllm:register"
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = []
+py-modules = []

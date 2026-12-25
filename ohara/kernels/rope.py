@@ -22,6 +22,8 @@ from dataclasses import dataclass
 
 import torch
 
+from ohara.kernels._specialization import no_specialize, runtime_scalars
+
 
 @dataclass(frozen=True)
 class YaRN:
@@ -127,7 +129,8 @@ except ImportError:
 
 
 if triton is not None:
-    @triton.jit
+    @triton.jit(do_not_specialize=no_specialize('T', 'SB', 'ROWS'))
+    @runtime_scalars('T', 'SB', 'ROWS')
     def _norm_rotary(X, W, COS, SIN, OUT, T: tl.constexpr, H: tl.constexpr, D: tl.constexpr,
                      SB: tl.constexpr, ST: tl.constexpr, SH: tl.constexpr, R: tl.constexpr,
                      EPS: tl.constexpr, ROWS: tl.constexpr, BD: tl.constexpr, BM: tl.constexpr):
@@ -149,7 +152,8 @@ if triton is not None:
         rotated = y * c + tl.where(col < R // 2, -yp, yp) * s
         tl.store(OUT + row[:, None] * D + col[None, :], tl.where(col[None, :] < R, rotated, y), mask)
 
-    @triton.jit
+    @triton.jit(do_not_specialize=no_specialize('T', 'SB', 'ROWS'))
+    @runtime_scalars('T', 'SB', 'ROWS')
     def _norm_rotary_backward(X, W, COS, SIN, DY, DX, DW, T: tl.constexpr, H: tl.constexpr, D: tl.constexpr,
                               SB: tl.constexpr, ST: tl.constexpr, SH: tl.constexpr, R: tl.constexpr,
                               EPS: tl.constexpr, ROWS: tl.constexpr, BD: tl.constexpr, BM: tl.constexpr):

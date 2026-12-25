@@ -427,3 +427,26 @@ def test_sources_can_be_appended_for_a_later_phase(tmp_path):
     inserted = dict(grown, sources={"c": ["c/part-000"], "a": ["a/part-000"], "b": ["b/part-000"]})
     with pytest.raises(ValueError, match="appended"):
         MixtureBatches(inserted, 64, 2, 0, 1, prefetch=0).load_state_dict(state)
+
+
+def _loader_cfg(source, seq_len=SEQ, micro_batch=2, rank=0, world=1):
+    from types import SimpleNamespace as NS
+
+    cfg = NS(data=NS(source=source, seed=3, prefetch=0), batch=NS(seq_len=seq_len, micro_batch=micro_batch))
+    mesh = NS(batch_rank=rank, dims=NS(batch=world))
+    return NS(vocab_size=500), cfg, mesh
+
+
+def test_make_loader_dispatch(manifest, tmp_path):
+    """synthetic, a manifest (.json) and a single uint32 shard keep their loaders."""
+    from ohara.pretrain.loader import SyntheticBatches, TokenBinBatches, make_loader
+
+    path = tmp_path / "m.json"
+    path.write_text(json.dumps(manifest))
+    assert isinstance(make_loader(*_loader_cfg("synthetic")), SyntheticBatches)
+    loader = make_loader(*_loader_cfg(str(path), rank=1, world=2))
+    assert isinstance(loader, MixtureBatches)
+    ref = MixtureBatches(manifest, SEQ, 2, 1, 2, seed=3, prefetch=0)
+    assert all(torch.equal(x, y) for x, y in zip(loader.next_batch(), ref.next_batch()))
+    shard = tmp_path / "a" / "part-000" / "000000.bin"
+    assert isinstance(make_loader(*_loader_cfg(str(shard))), TokenBinBatches)

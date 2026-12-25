@@ -22,6 +22,8 @@ import torch.nn.functional as F
 
 from ohara.quantization.fp8 import E4M3, E5M2, quantize_tensorwise
 
+from ohara.kernels._specialization import no_specialize
+
 try:
     import triton
     import triton.language as tl
@@ -37,7 +39,7 @@ PRECISIONS = {"bf16": (False, False, False), "fp8": (True, True, True), "fp8_hp_
 GRAD_Q = torch.finfo(E5M2).max / 2
 
 if triton is not None:
-    @triton.jit
+    @triton.jit(do_not_specialize=no_specialize('V', 'ignore_index'))
     def _softmax_grad(LOGITS, TARGETS, GRAD, GRAD8, LOSS, SCALE, V, ignore_index, Q, Z, BV: tl.constexpr,
                       HP: tl.constexpr, LP: tl.constexpr):
         row = tl.program_id(0)
