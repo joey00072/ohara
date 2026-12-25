@@ -1,0 +1,18 @@
+commit	val_bpb	memory_gb	status	description
+370c43f	1.140925	21.6	keep	baseline (3 same-seed runs: 1.140925, 1.140557, 1.140928)
+719ae03	1.107891	21.6	keep	total batch 2**18 -> 2**17 (1191 steps)
+989b9bd	1.104383	21.4	keep	total batch 2**17 -> 2**16, no grad accum (2332 steps); marginal
+2f60d55	1.090152	21.6	keep	value embeddings on alternating layers (ResFormer gate)
+c351bd8	1.100177	28.8	discard	depth 8 -> 10 (width 640, 1428 steps)
+121f622	1.106712	16.1	discard	depth 8 -> 6 (width 384, 3873 steps)
+25bbd51	1.088536	21.6	discard	warmdown 0.5 -> 0.65 (-0.0016, within noise)
+0d410b0	1.088087	21.6	keep	warmdown 0.5 -> 0.8 (-0.002; consistent with 0.65 run)
+294c7ed	1.091221	21.6	discard	matrix LR 0.02 -> 0.03
+b69f5f9	1.089501	21.6	discard	matrix LR 0.02 -> 0.015
+16add95	1.087668	20.9	discard	smear previous-token mix (-0.0004, tie; adds code)
+0e9ee5b	1.085656	13.6	keep	compile CE with model: mfu 43.8 -> 47.5%, 2462 steps, 22 -> 14 GB
+6f5c9ad	1.080008	13.6	keep	scale normalized q,k by 1.2 (sharper attention)
+c9fb323	1.082786	13.6	discard	q,k scale 1.2 -> 1.4
+0752a3e	1.083895	13.7	discard	head dim 128 -> 64 (8 heads)
+da54852	1.080306	13.6	discard	weight decay 0.2 -> 0.1 (tie)
+85c40f3	1.080862	13.6	discard	unembedding LR 0.008 -> 0.016 (tie)

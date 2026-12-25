@@ -1,0 +1,199 @@
+{
+ "root": "/data/users/shubham/ohara-ar/data/tokens",
+ "sources": {
+  "dclm": [
+   "dclm/mid1-000",
+   "dclm/v2-001",
+   "dclm/v2-002",
+   "dclm/v2-003"
+  ],
+  "stack_edu": [
+   "stack_edu_dedup/part-000",
+   "stack_edu/v2-001"
+  ],
+  "code_web": [
+   "code_web/mid1-000",
+   "code_web/v2-001"
+  ],
+  "finemath": [
+   "finemath/mid1-000",
+   "finemath/v2-001"
+  ],
+  "megamath_web_pro": [
+   "megamath_web_pro/mid1-000"
+  ],
+  "finemath_4plus": [
+   "finemath_4plus/mid1-000"
+  ],
+  "pdfs": [
+   "pdfs_dedup/part-000",
+   "pdfs/v2-001"
+  ],
+  "stackexchange": [
+   "stackexchange/mid1-000",
+   "stackexchange/v2-001"
+  ],
+  "pes2o": [
+   "pes2o/mid1-000",
+   "pes2o/v2-001"
+  ],
+  "arxiv": [
+   "arxiv_dedup/part-000"
+  ],
+  "books": [
+   "books/mid1-000",
+   "books/v2-001"
+  ],
+  "wiki": [
+   "wiki_dedup/part-000"
+  ],
+  "swallow_code_v2": [
+   "swallow_code_v2/v2-001"
+  ],
+  "swallow_math_v2": [
+   "swallow_math_v2/v2-001"
+  ],
+  "fineweb_edu_v2": [
+   "fineweb_edu/v2-001",
+   "fineweb_edu/v2-002",
+   "fineweb_edu/v2-003"
+  ],
+  "dolmino_qa": [
+   "dolmino_qa/d1-000",
+   "dolmino_qa/d2-000",
+   "dolmino_qa/d1-001"
+  ],
+  "dolmino_math": [
+   "dolmino_math/d1-000",
+   "dolmino_math/d2-000",
+   "dolmino_math/d1-001"
+  ],
+  "dolmino_code": [
+   "dolmino_code/d1-000",
+   "dolmino_code/d2-000",
+   "dolmino_code/d1-001"
+  ],
+  "dolmino_web": [
+   "dolmino_web/d1-000",
+   "dolmino_web/d2-000"
+  ],
+  "dolmino_reason": [
+   "dolmino_reason/d1-000",
+   "dolmino_reason/d2-000",
+   "dolmino_reason/d1-001"
+  ],
+  "nemo_synth_qa": [
+   "nemo_synth_qa/v2-001"
+  ],
+  "nemo_stem_sft": [
+   "nemo_stem_sft/v2-001"
+  ],
+  "nemo_mcq": [
+   "nemo_mcq/v2-001"
+  ],
+  "nemo_math_textbooks": [
+   "nemo_math_textbooks/v2-001"
+  ],
+  "nemo_code_concepts": [
+   "nemo_code_concepts/v2-001"
+  ],
+  "nemo_rqa": [
+   "nemo_rqa/v2-001"
+  ],
+  "longmino_128k": [
+   "longmino_128k/part-000"
+  ],
+  "longmino_256k": [
+   "longmino_256k/part-000"
+  ],
+  "agent_swe": [
+   "agent_swe/s4-000"
+  ],
+  "books_long": [
+   "books_long/s4-000"
+  ],
+  "arxiv_long": [
+   "arxiv_long/s4-000"
+  ],
+  "synth_32k": [
+   "synth_32k/s4-000"
+  ],
+  "math_long": [
+   "math_long/s4-000"
+  ],
+  "longmino_32k": [
+   "longmino_32k/s4-000"
+  ]
+ },
+ "phases": [
+  {
+   "start_tokens": 0,
+   "weights": {
+    "longmino_128k": 0.22,
+    "agent_swe": 0.08,
+    "books_long": 0.07,
+    "arxiv_long": 0.07,
+    "longmino_256k": 0.05,
+    "synth_32k": 0.05,
+    "math_long": 0.03,
+    "longmino_32k": 0.03,
+    "dclm": 0.04800000000000001,
+    "fineweb_edu_v2": 0.06,
+    "pdfs": 0.01,
+    "stackexchange": 0.01,
+    "pes2o": 0.004,
+    "arxiv": 0.004,
+    "books": 0.004,
+    "wiki": 0.002,
+    "stack_edu": 0.04,
+    "code_web": 0.008,
+    "finemath_4plus": 0.016,
+    "megamath_web_pro": 0.014000000000000002,
+    "finemath": 0.012000000000000002,
+    "dolmino_qa": 0.032,
+    "nemo_synth_qa": 0.012000000000000002,
+    "nemo_stem_sft": 0.012000000000000002,
+    "nemo_mcq": 0.006000000000000001,
+    "dolmino_math": 0.018000000000000002,
+    "swallow_math_v2": 0.014000000000000002,
+    "nemo_math_textbooks": 0.008,
+    "dolmino_code": 0.016,
+    "swallow_code_v2": 0.012000000000000002,
+    "nemo_code_concepts": 0.01,
+    "dolmino_reason": 0.01,
+    "nemo_rqa": 0.006000000000000001,
+    "dolmino_web": 0.012000000000000002
+   }
+  }
+ ],
+ "exclude": "/data/users/shubham/ohara-ar/data/v2-s4.exclude.json",
+ "plan": "plan_v2 s4",
+ "skip": {
+  "dclm": 245503,
+  "stack_edu": 161353,
+  "code_web": 34559,
+  "finemath": 48025,
+  "megamath_web_pro": 39500,
+  "finemath_4plus": 38604,
+  "pdfs": 41291,
+  "stackexchange": 33663,
+  "pes2o": 17281,
+  "arxiv": 13467,
+  "books": 13466,
+  "wiki": 6733,
+  "swallow_code_v2": 24319,
+  "swallow_math_v2": 27236,
+  "fineweb_edu_v2": 162453,
+  "dolmino_qa": 84834,
+  "dolmino_math": 61411,
+  "dolmino_code": 58494,
+  "dolmino_web": 36581,
+  "dolmino_reason": 26034,
+  "nemo_synth_qa": 17508,
+  "nemo_stem_sft": 17509,
+  "nemo_mcq": 8755,
+  "nemo_math_textbooks": 11674,
+  "nemo_code_concepts": 14590,
+  "nemo_rqa": 8755
+ }
+}

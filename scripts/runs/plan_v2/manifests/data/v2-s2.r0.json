@@ -1,0 +1,94 @@
+{
+ "root": "/data/users/shubham/ohara-ar/data/tokens",
+ "sources": {
+  "dclm": [
+   "dclm/mid1-000",
+   "dclm/v2-001",
+   "dclm/v2-002",
+   "dclm/v2-003"
+  ],
+  "fineweb_edu": [
+   "fineweb_edu/mid1-000"
+  ],
+  "stack_edu": [
+   "stack_edu_dedup/part-000"
+  ],
+  "code_web": [
+   "code_web/mid1-000"
+  ],
+  "finemath": [
+   "finemath/mid1-000"
+  ],
+  "megamath_web_pro": [
+   "megamath_web_pro/mid1-000"
+  ],
+  "finemath_4plus": [
+   "finemath_4plus/mid1-000"
+  ],
+  "pdfs": [
+   "pdfs_dedup/part-000"
+  ],
+  "stackexchange": [
+   "stackexchange/mid1-000"
+  ],
+  "pes2o": [
+   "pes2o/mid1-000"
+  ],
+  "arxiv": [
+   "arxiv_dedup/part-000"
+  ],
+  "books": [
+   "books/mid1-000"
+  ],
+  "wiki": [
+   "wiki_dedup/part-000"
+  ],
+  "dolmino_qa": [
+   "dolmino_qa/d1-000",
+   "dolmino_qa/d2-000"
+  ],
+  "dolmino_math": [
+   "dolmino_math/d1-000",
+   "dolmino_math/d2-000"
+  ],
+  "dolmino_code": [
+   "dolmino_code/d1-000",
+   "dolmino_code/d2-000"
+  ],
+  "dolmino_web": [
+   "dolmino_web/d1-000",
+   "dolmino_web/d2-000"
+  ],
+  "dolmino_reason": [
+   "dolmino_reason/d1-000",
+   "dolmino_reason/d2-000"
+  ]
+ },
+ "phases": [
+  {
+   "start_tokens": 0,
+   "weights": {
+    "dclm": 0.23,
+    "fineweb_edu": 0.22,
+    "stack_edu": 0.135,
+    "code_web": 0.03,
+    "finemath": 0.04,
+    "megamath_web_pro": 0.025,
+    "finemath_4plus": 0.02,
+    "pdfs": 0.035,
+    "stackexchange": 0.025,
+    "pes2o": 0.015,
+    "arxiv": 0.01,
+    "books": 0.01,
+    "wiki": 0.005,
+    "dolmino_qa": 0.05,
+    "dolmino_math": 0.055,
+    "dolmino_code": 0.055,
+    "dolmino_web": 0.025,
+    "dolmino_reason": 0.015
+   }
+  }
+ ],
+ "exclude": "/data/users/shubham/ohara-ar/data/v2-s2.exclude.json",
+ "plan": "plan_v2 s2"
+}

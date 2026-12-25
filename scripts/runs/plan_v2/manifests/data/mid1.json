@@ -1,0 +1,73 @@
+{
+ "root": "/data/users/shubham/ohara-ar/data/tokens",
+ "sources": {
+  "dolmino_i2": [
+   "dolmino_i2/mid1-000"
+  ],
+  "dolmino": [
+   "dolmino/mid1-000"
+  ],
+  "stack_edu": [
+   "stack_edu/mid1-000"
+  ],
+  "code_web": [
+   "code_web/mid1-000"
+  ],
+  "finemath_4plus": [
+   "finemath_4plus/mid1-000"
+  ],
+  "megamath_web_pro": [
+   "megamath_web_pro/mid1-000"
+  ],
+  "finemath": [
+   "finemath/mid1-000"
+  ],
+  "fineweb_edu": [
+   "fineweb_edu/mid1-000"
+  ],
+  "dclm": [
+   "dclm/mid1-000"
+  ],
+  "arxiv": [
+   "arxiv/mid1-000"
+  ],
+  "pes2o": [
+   "pes2o/mid1-000"
+  ],
+  "pdfs": [
+   "pdfs/mid1-000"
+  ],
+  "stackexchange": [
+   "stackexchange/mid1-000"
+  ],
+  "wiki": [
+   "wiki/mid1-000"
+  ],
+  "books": [
+   "books/mid1-000"
+  ]
+ },
+ "phases": [
+  {
+   "start_tokens": 0,
+   "weights": {
+    "dolmino_i2": 0.3,
+    "dolmino": 0.12,
+    "stack_edu": 0.115,
+    "code_web": 0.03,
+    "finemath_4plus": 0.05,
+    "megamath_web_pro": 0.046,
+    "finemath": 0.03,
+    "fineweb_edu": 0.095,
+    "dclm": 0.08,
+    "arxiv": 0.028,
+    "pes2o": 0.008,
+    "pdfs": 0.04,
+    "stackexchange": 0.04,
+    "wiki": 0.008,
+    "books": 0.01
+   }
+  }
+ ],
+ "exclude": "/data/users/shubham/ohara-ar/data/decontam/exclude-mid1.json"
+}

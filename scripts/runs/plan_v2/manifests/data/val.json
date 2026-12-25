@@ -1,0 +1,72 @@
+{
+ "root": "/data/users/shubham/ohara-ar/data/tokens",
+ "sources": {
+  "dclm": [
+   "dclm/val"
+  ],
+  "fineweb_edu": [
+   "fineweb_edu/val"
+  ],
+  "pdfs": [
+   "pdfs/val"
+  ],
+  "arxiv": [
+   "arxiv/val"
+  ],
+  "pes2o": [
+   "pes2o/val"
+  ],
+  "wiki": [
+   "wiki/val"
+  ],
+  "stackexchange": [
+   "stackexchange/val"
+  ],
+  "books": [
+   "books/val"
+  ],
+  "stack_edu": [
+   "stack_edu/val"
+  ],
+  "code_web": [
+   "code_web/val"
+  ],
+  "finemath": [
+   "finemath/val"
+  ],
+  "megamath_web_pro": [
+   "megamath_web_pro/val"
+  ],
+  "finemath_4plus": [
+   "finemath_4plus/val"
+  ],
+  "dolmino": [
+   "dolmino/val"
+  ],
+  "dolmino_i2": [
+   "dolmino_i2/val"
+  ]
+ },
+ "phases": [
+  {
+   "start_tokens": 0,
+   "weights": {
+    "dclm": 1.0,
+    "fineweb_edu": 1.0,
+    "pdfs": 1.0,
+    "arxiv": 1.0,
+    "pes2o": 1.0,
+    "wiki": 1.0,
+    "stackexchange": 1.0,
+    "books": 1.0,
+    "stack_edu": 1.0,
+    "code_web": 1.0,
+    "finemath": 1.0,
+    "megamath_web_pro": 1.0,
+    "finemath_4plus": 1.0,
+    "dolmino": 1.0,
+    "dolmino_i2": 1.0
+   }
+  }
+ ]
+}
